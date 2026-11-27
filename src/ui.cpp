@@ -3,11 +3,26 @@
 #include <Geode/ui/SceneEvent.hpp>
 #include <Geode/utils/ColorProvider.hpp>
 #include <asp/fs/fs.hpp>
-#include <cstdlib>
+#include <algorithm>
+#include <cctype>
 #include <functional>
 #include <thread>
+#include <utility>
 
 using namespace geode::prelude;
+
+// ---------------------------------------------------------------------------
+// Wallpaper Wizard UI
+// ---------------------------------------------------------------------------
+// Rough layout of this file:
+//  - shared widgets and saved-data migration helpers (top)
+//  - BackgroundPreviewPopup: the large preview of one image
+//  - BackgroundPopup: the main picker (list, scope toggle, filter, toolbar)
+//  - BackgroundSwapPopup: image replacement (move every use of another image
+//    onto the image currently open in the preview)
+//  - extra-layer background helpers (creating/removing the covering sprite on
+//    interfaces that have no background of their own)
+// ---------------------------------------------------------------------------
 
 // Interfaces whose default image lives at config/<interface>.png. The keys
 // match either the filename passed to tryReplace (for freshly created
@@ -92,12 +107,54 @@ static void initSavedBackgrounds() {
     }
 }
 
-// Shrink a TextInput's background height and font to 80% without scaling the
-// TextInput node itself: scaling the node (or any of its ancestors) makes
-// CCTextInputNode place the caret at the wrong spot. Resizing the background
-// nine-slice and lowering the label scales only affect drawing, so the touch
-// mapping used by the caret stays correct.
-static void shrinkTextInputVisuals(geode::TextInput* input) {
+// Records a filename-based display name for every image the mod knows about.
+// Files are passed in by the scan; saved backgrounds are included too, so an
+// image whose file has already disappeared still has a display name and can be
+// found in the "replace" list (where its now-unused entry can be merged away).
+static void ensureDisplayNames(std::vector<asp::fs::Path> const& files = {}) {
+    auto names = getDisplayNames();
+    bool changed = false;
+
+    auto addPath = [&](asp::fs::Path const& path, std::string const& fallback) {
+        auto saved = pathToSaved(path);
+        auto canonical = canonicalSavedPath(saved);
+        if (canonical.empty())
+            return;
+        if (auto it = names.find(canonical);
+            it != names.end() && !it->second.empty()) {
+            return;
+        }
+
+        auto fileName = fallback;
+        if (auto name = path.filename())
+            fileName = name->string();
+
+        names[canonical] = displayFileName(fileName);
+        changed = true;
+    };
+
+    for (auto const& file : files)
+        addPath(file, pathToSaved(file));
+
+    for (auto const& [key, value] : getSavedBackgrounds()) {
+        if (value.empty())
+            continue;
+        addPath(savedToPath(value), canonicalSavedPath(value));
+    }
+
+    if (changed) {
+        Mod::get()->setSavedValue("display-names", names);
+        (void)Mod::get()->saveData();
+    }
+}
+
+// Shared font/placeholder scale for the picker's compact text inputs (the
+// name filter and the rename field), so both look the same size.
+static constexpr float SMALL_TEXT_INPUT_SCALE = 0.55f;
+
+// Shrink a TextInput's background height and fonts to 80% without scaling the
+// TextInput node itself.
+static void shrinkTextInputVisuals(geode::TextInput* input, float scale = 0.8f) {
     if (!input)
         return;
 
@@ -106,13 +163,8 @@ static void shrinkTextInputVisuals(geode::TextInput* input) {
         background->setContentSize({size.width, size.height * 0.8f});
     }
 
-    if (auto node = input->getInputNode()) {
-        node->setLabelPlaceholderScale(0.4f); // default 0.5
-        node->setMaxLabelScale(0.48f);        // default 0.6
-        // Re-apply the scales to the already-created placeholder label.
-        node->refreshLabel();
-        node->updateLabel(node->getString());
-    }
+    input->setFontScale(scale);
+    input->setPlaceholderScale(scale);
 }
 
 static geode::ListenerHandle g_geodeBackgroundListener;
@@ -124,7 +176,6 @@ static cocos2d::CCNode* g_geodeThemeBackground = nullptr;
 
 static cocos2d::CCSprite* attachModsLayerBackground(cocos2d::CCNode* modsLayer);
 static char const* extraLayerSettingKey(cocos2d::CCNode* layer);
-static void migrateBackgroundStorage();
 
 $on_mod(Loaded) {
     initSavedBackgrounds();
@@ -143,10 +194,6 @@ $on_mod(Loaded) {
 
     // Add the background under ModsLayer itself once the new scene is ready.
     g_sceneListener = geode::SceneEvent().listen([](cocos2d::CCScene* scene) {
-        // The game managers are initialized by the time the first scene is
-        // switched, so migrate old saved keys here as well.
-        migrateBackgroundStorage();
-
         if (!scene)
             return;
 
@@ -370,7 +417,8 @@ static CCMenuItemSpriteExtra* createGreenCircleButton(
     char const* iconName,
     float iconSize,
     cocos2d::CCObject* target,
-    cocos2d::SEL_MenuHandler handler
+    cocos2d::SEL_MenuHandler handler,
+    float containerScale = 1.f
 ) {
     constexpr float SIZE = 24.f;
 
@@ -409,6 +457,15 @@ static CCMenuItemSpriteExtra* createGreenCircleButton(
 
     auto item = CCMenuItemSpriteExtra::create(container, target, handler);
     item->setContentSize({SIZE, SIZE});
+
+    // Scale only the visual CCNode child, never the menu item itself: the
+    // item's click area and the row spacing must stay at SIZE. Recenter the
+    // child so it grows around its middle instead of its bottom-left anchor.
+    if (containerScale != 1.f) {
+        container->setAnchorPoint(ccp(0.5f, 0.5f));
+        container->setPosition(ccp(SIZE / 2.f, SIZE / 2.f));
+        container->setScale(containerScale);
+    }
     return item;
 }
 
@@ -499,21 +556,23 @@ bool BackgroundPreviewPopup::init(asp::fs::Path const& file, BackgroundPopup* ow
     if (!Popup::init(420.f, 280.f))
         return false;
 
-    m_file = file;
-    m_owner = owner;
+    this->m_file = file;
+    this->m_owner = owner;
 
     auto savedPath = pathToSaved(file);
     std::string fileName = file.filename() ? std::string(file.filename()->string()) : file.string();
     auto displayName = getDisplayName(savedPath);
     this->setTitle(displayName.empty() ? displayFileName(fileName) : displayName);
 
-    loadImage();
+    this->loadImage();
 
-    m_buttonMenu = CCMenu::create();
-    m_buttonMenu->setContentSize({420.f, 280.f});
-    m_buttonMenu->setAnchorPoint(ccp(0.f, 0.f));
-    m_buttonMenu->setPosition(ccp(0.f, 0.f));
-    m_mainLayer->addChild(m_buttonMenu);
+    this->m_buttonMenu = CCMenu::create();
+    this->m_buttonMenu->setContentSize({420.f, 280.f});
+    this->m_buttonMenu->setAnchorPoint(ccp(0.f, 0.f));
+    this->m_buttonMenu->setPosition(ccp(0.f, 0.f));
+    // Keep the action row above the preview image and the title label.
+    this->m_buttonMenu->setZOrder(3);
+    this->m_mainLayer->addChild(this->m_buttonMenu);
 
     constexpr float SLOT = 30.f;
     constexpr float GAP = 8.f;
@@ -524,31 +583,34 @@ bool BackgroundPreviewPopup::init(asp::fs::Path const& file, BackgroundPopup* ow
         if (!item)
             return;
         item->setPosition(ccp(x + SLOT / 2.f, ROW_Y));
-        m_buttonMenu->addChild(item);
+        this->m_buttonMenu->addChild(item);
         x += SLOT + GAP;
     };
 
-    // Favorite (bare)
+    // The favourite button was removed from this row. The replacement action
+    // now takes its place; it is inserted first and then swapped with the
+    // placement cycler, leaving the final order: cycle, expand, replace,
+    // apply, rename, refresh, delete.
+    // Cycle the image placement mode
     addRowButton(createScaledIconButton(
-        isFavorite(savedPath) ? "gj_heartOn_001.png" : "gj_heartOff_001.png",
-        0.9f, SLOT, this, menu_selector(BackgroundPreviewPopup::onFavorite),
-        &m_favoriteIcon
+        "GJ_editModeBtn_001.png", 0.6f, SLOT, this,
+        menu_selector(BackgroundPreviewPopup::onCyclePlacement)
     ));
     // Apply this image to every interface
     addRowButton(createScaledIconButton(
         "GJ_shareBtn_001.png", 0.35f, SLOT, this,
         menu_selector(BackgroundPreviewPopup::onExpand)
     ));
-    // Cycle the image placement mode
-    addRowButton(createScaledIconButton(
-        "GJ_editModeBtn_001.png", 0.6f, SLOT, this,
-        menu_selector(BackgroundPreviewPopup::onCyclePlacement)
+    // Replace other images with this one
+    addRowButton(createGreenCircleButton(
+        "shuffleIcon_001.png", 14.f, this,
+        menu_selector(BackgroundPreviewPopup::onHandover), 1.2f
     ));
     // Apply, using the same texture as the list cells
     addRowButton(createScaledIconButton(
-        isApplied() ? "GJ_selectSongOnBtn_001.png" : "GJ_selectSongBtn_001.png",
+        this->isApplied() ? "GJ_selectSongOnBtn_001.png" : "GJ_selectSongBtn_001.png",
         0.9f, SLOT, this, menu_selector(BackgroundPreviewPopup::onApply),
-        &m_applyIcon
+        &this->m_applyIcon
     ));
     // Rename
     addRowButton(createScaledIconButton(
@@ -570,29 +632,29 @@ bool BackgroundPreviewPopup::init(asp::fs::Path const& file, BackgroundPopup* ow
     // rename button is pressed.
     // Keep the input node unscaled: scaling it breaks the cursor placement in
     // CCTextInputNode. Shrink only the background/font visuals instead.
-    m_renameInput = TextInput::create(328.f, "New name", "bigFont.fnt");
-    shrinkTextInputVisuals(m_renameInput);
-    m_renameInput->setMaxCharCount(30);
+    this->m_renameInput = TextInput::create(328.f, "New name", "bigFont.fnt");
+    shrinkTextInputVisuals(this->m_renameInput, SMALL_TEXT_INPUT_SCALE);
+    this->m_renameInput->setMaxCharCount(30);
     {
         std::string asciiAllowed;
         for (int c = 32; c <= 126; ++c)
             asciiAllowed.push_back(static_cast<char>(c));
-        m_renameInput->setFilter(std::move(asciiAllowed));
+        this->m_renameInput->setFilter(std::move(asciiAllowed));
     }
-    m_renameInput->setCallback([this](std::string const&) {
+    this->m_renameInput->setCallback([this](std::string const&) {
         this->updateRenameButtons();
     });
-    m_renameInput->setVisible(false);
-    m_mainLayer->addChildAtPosition(
-        m_renameInput, Anchor::Center, ccp(-35.f, -116.f), ccp(0.5f, 0.5f)
+    this->m_renameInput->setVisible(false);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_renameInput, Anchor::Center, ccp(-35.f, -116.f), ccp(0.5f, 0.5f)
     );
 
-    m_renameMenu = CCMenu::create();
-    m_renameMenu->setContentSize({420.f, 280.f});
-    m_renameMenu->setAnchorPoint(ccp(0.f, 0.f));
-    m_renameMenu->setPosition(ccp(0.f, 0.f));
-    m_renameMenu->setVisible(false);
-    m_mainLayer->addChild(m_renameMenu);
+    this->m_renameMenu = CCMenu::create();
+    this->m_renameMenu->setContentSize({420.f, 280.f});
+    this->m_renameMenu->setAnchorPoint(ccp(0.f, 0.f));
+    this->m_renameMenu->setPosition(ccp(0.f, 0.f));
+    this->m_renameMenu->setVisible(false);
+    this->m_mainLayer->addChild(this->m_renameMenu);
 
     // Single button whose label and background tint switch between
     // Rename (green) and Cancel (gray).
@@ -608,60 +670,62 @@ bool BackgroundPreviewPopup::init(asp::fs::Path const& file, BackgroundPopup* ow
         background->setAnchorPoint(ccp(0.5f, 0.5f));
         background->setPosition(ccp(CONFIRM_WIDTH / 2.f, CONFIRM_HEIGHT / 2.f));
         confirmNode->addChild(background);
-        m_renameBg = background;
+        this->m_renameBg = background;
     }
 
-    m_renameLabel = Label::create("Rename", "bigFont.fnt");
+    this->m_renameLabel = Label::create("Rename", "bigFont.fnt");
     // 0.8 is the target size; shrink only if the word would not fit the fixed
     // button width (the two captions have different lengths).
-    m_renameLabel->setLimitLabelWidth(CONFIRM_WIDTH - 10.f, 0.8f, 0.4f);
-    m_renameLabel->setPosition(ccp(CONFIRM_WIDTH / 2.f, CONFIRM_HEIGHT / 2.f));
-    confirmNode->addChild(m_renameLabel);
+    this->m_renameLabel->setLimitLabelWidth(CONFIRM_WIDTH - 10.f, 0.8f, 0.4f);
+    this->m_renameLabel->setPosition(ccp(CONFIRM_WIDTH / 2.f, CONFIRM_HEIGHT / 2.f));
+    confirmNode->addChild(this->m_renameLabel);
 
     auto confirmItem = CCMenuItemSpriteExtra::create(
         confirmNode, this,
         menu_selector(BackgroundPreviewPopup::onRenameConfirm)
     );
     confirmItem->setPosition(ccp(380.f, 24.f));
-    m_renameMenu->addChild(confirmItem);
+    this->m_renameMenu->addChild(confirmItem);
 
     return true;
 }
 
+// (Re)builds the clipped preview for m_file: black backing, screen-aspect
+// frame, clipping stencil and the lazily decoded image inside it.
 void BackgroundPreviewPopup::loadImage() {
-    if (m_image) {
-        m_image->removeFromParent();
-        m_image = nullptr;
+    if (this->m_image) {
+        this->m_image->removeFromParent();
+        this->m_image = nullptr;
     }
-    if (m_imageClip) {
-        m_imageClip->removeFromParent();
-        m_imageClip = nullptr;
+    if (this->m_imageClip) {
+        this->m_imageClip->removeFromParent();
+        this->m_imageClip = nullptr;
     }
-    if (m_imageFrame) {
-        m_imageFrame->removeFromParent();
-        m_imageFrame = nullptr;
+    if (this->m_imageFrame) {
+        this->m_imageFrame->removeFromParent();
+        this->m_imageFrame = nullptr;
     }
 
     // Screen boundary for the preview: a solid black backing extending 2
     // units past the frame on every side, shifted up 4 pixels with the frame.
-    m_frameSize = fitToScreenAspect(380.f, 190.f);
+    this->m_frameSize = fitToScreenAspect(380.f, 190.f);
 
     constexpr float PREVIEW_Y_OFFSET = 4.f;
-    auto contentSize = m_mainLayer->getContentSize();
+    auto contentSize = this->m_mainLayer->getContentSize();
     auto frame = CCLayerColor::create(
         ccColor4B{0, 0, 0, 255},
-        m_frameSize.width + 4.f,
-        m_frameSize.height + 4.f
+        this->m_frameSize.width + 4.f,
+        this->m_frameSize.height + 4.f
     );
     if (frame) {
         // CCLayerColor ignores its anchor point; position its bottom-left.
         frame->setPosition(ccp(
-            contentSize.width * 0.5f - (m_frameSize.width + 4.f) * 0.5f,
+            contentSize.width * 0.5f - (this->m_frameSize.width + 4.f) * 0.5f,
             contentSize.height * 0.5f + PREVIEW_Y_OFFSET
-                - (m_frameSize.height + 4.f) * 0.5f
+                - (this->m_frameSize.height + 4.f) * 0.5f
         ));
-        m_imageFrame = frame;
-        m_mainLayer->addChild(frame);
+        this->m_imageFrame = frame;
+        this->m_mainLayer->addChild(frame);
     }
 
     // Clip the image to the screen rect so Fill-mode overflow stays hidden.
@@ -669,25 +733,25 @@ void BackgroundPreviewPopup::loadImage() {
     if (stencil) {
         auto size = stencil->getContentSize();
         if (size.width > 0.f && size.height > 0.f) {
-            stencil->setScaleX(m_frameSize.width / size.width);
-            stencil->setScaleY(m_frameSize.height / size.height);
+            stencil->setScaleX(this->m_frameSize.width / size.width);
+            stencil->setScaleY(this->m_frameSize.height / size.height);
         }
         stencil->setAnchorPoint(ccp(0.f, 0.f));
         stencil->setPosition(ccp(0.f, 0.f));
     }
 
     auto clip = CCClippingNode::create(stencil);
-    clip->setContentSize(m_frameSize);
+    clip->setContentSize(this->m_frameSize);
     clip->setAnchorPoint(ccp(0.5f, 0.5f));
-    m_imageClip = clip;
-    m_mainLayer->addChildAtPosition(
+    this->m_imageClip = clip;
+    this->m_mainLayer->addChildAtPosition(
         clip, Anchor::Center, ccp(0.f, PREVIEW_Y_OFFSET), ccp(0.5f, 0.5f)
     );
 
-    auto image = LazySprite::create(m_frameSize, true);
+    auto image = LazySprite::create(this->m_frameSize, true);
     image->setAutoResize(false);
     image->setAnchorPoint(ccp(0.5f, 0.5f));
-    image->setPosition(ccp(m_frameSize.width / 2.f, m_frameSize.height / 2.f));
+    image->setPosition(ccp(this->m_frameSize.width / 2.f, this->m_frameSize.height / 2.f));
 
     // The callback must be installed before loading: a texture-cache hit
     // finishes synchronously inside loadFromFile.
@@ -697,23 +761,25 @@ void BackgroundPreviewPopup::loadImage() {
         this->updateImageLayout();
     });
 
-    m_image = image;
+    this->m_image = image;
     clip->addChild(image);
-    image->loadFromFile(m_file);
+    image->loadFromFile(this->m_file);
 }
 
+// Scales the decoded image with the placement mode currently stored for this
+// file, so the preview matches what applying it would look like.
 void BackgroundPreviewPopup::updateImageLayout() {
-    if (!m_image)
+    if (!this->m_image)
         return;
 
-    auto size = m_image->getContentSize();
+    auto size = this->m_image->getContentSize();
     if (size.width <= 0.f || size.height <= 0.f)
         return;
 
-    float scaleX = m_frameSize.width / size.width;
-    float scaleY = m_frameSize.height / size.height;
+    float scaleX = this->m_frameSize.width / size.width;
+    float scaleY = this->m_frameSize.height / size.height;
 
-    switch (getImagePlacementForFile(m_file)) {
+    switch (getImagePlacementForFile(this->m_file)) {
         case ImagePlacement::Fit: {
             float scale = std::min(scaleX, scaleY);
             scaleX = scaleY = scale;
@@ -728,10 +794,10 @@ void BackgroundPreviewPopup::updateImageLayout() {
             break;
     }
 
-    m_image->setScaleX(scaleX);
-    m_image->setScaleY(scaleY);
-    m_image->setAnchorPoint(ccp(0.5f, 0.5f));
-    m_image->setPosition(ccp(m_frameSize.width / 2.f, m_frameSize.height / 2.f));
+    this->m_image->setScaleX(scaleX);
+    this->m_image->setScaleY(scaleY);
+    this->m_image->setAnchorPoint(ccp(0.5f, 0.5f));
+    this->m_image->setPosition(ccp(this->m_frameSize.width / 2.f, this->m_frameSize.height / 2.f));
 }
 
 BackgroundPreviewPopup* BackgroundPreviewPopup::create(asp::fs::Path const& file, BackgroundPopup* owner) {
@@ -744,97 +810,104 @@ BackgroundPreviewPopup* BackgroundPreviewPopup::create(asp::fs::Path const& file
     return nullptr;
 }
 
+// Whether the previewed image is the one saved for the picker's current scope.
 bool BackgroundPreviewPopup::isApplied() const {
-    if (!m_owner)
+    if (!this->m_owner)
         return false;
 
     // The apply button reflects the saved configuration, even while the
     // interface's background display is still turned off: applying records
     // the image first and then offers to enable the display.
-    auto saved = getSavedBackground(m_owner->m_layerKey);
+    auto saved = getSavedBackground(this->m_owner->m_layerKey);
     return !saved.empty()
-        && canonicalSavedPath(saved) == canonicalSavedPath(pathToSaved(m_file));
+        && canonicalSavedPath(saved) == canonicalSavedPath(pathToSaved(this->m_file));
 }
 
+// Syncs the apply button's icon with the saved state (green check when this
+// image is the one currently saved for the scope).
 void BackgroundPreviewPopup::updateApplyIcon() {
-    if (!m_applyIcon)
+    if (!this->m_applyIcon)
         return;
 
-    auto frameName = isApplied() ? "GJ_selectSongOnBtn_001.png" : "GJ_selectSongBtn_001.png";
+    auto frameName = this->isApplied() ? "GJ_selectSongOnBtn_001.png" : "GJ_selectSongBtn_001.png";
     if (auto frame = CCSpriteFrameCache::get()->spriteFrameByName(frameName))
-        m_applyIcon->setDisplayFrame(frame);
+        this->m_applyIcon->setDisplayFrame(frame);
 }
 
+// The rename bar uses a single button: "Rename" (green) while the input has
+// text, "Cancel" (gray) otherwise.
 void BackgroundPreviewPopup::updateRenameButtons() {
-    if (!m_renameInput)
+    if (!this->m_renameInput)
         return;
 
-    bool hasText = !trimAscii(m_renameInput->getString()).empty();
+    bool hasText = !trimAscii(this->m_renameInput->getString()).empty();
 
-    if (m_renameLabel)
-        m_renameLabel->setString(hasText ? "Rename" : "Cancel");
-    if (m_renameBg) {
-        m_renameBg->setColor(hasText
+    if (this->m_renameLabel)
+        this->m_renameLabel->setString(hasText ? "Rename" : "Cancel");
+    if (this->m_renameBg) {
+        this->m_renameBg->setColor(hasText
             ? ccc3(70, 200, 70)
             : ccc3(125, 125, 125));
     }
 }
 
+// Replaces the action row with the rename bar and focuses the text input.
 void BackgroundPreviewPopup::enterRenameMode() {
-    if (!m_buttonMenu || !m_renameInput || !m_renameMenu)
+    if (!this->m_buttonMenu || !this->m_renameInput || !this->m_renameMenu)
         return;
 
-    auto savedPath = pathToSaved(m_file);
+    auto savedPath = pathToSaved(this->m_file);
     auto name = getDisplayName(savedPath);
-    if (name.empty() && m_file.filename())
-        name = displayFileName(m_file.filename()->string());
+    if (name.empty() && this->m_file.filename())
+        name = displayFileName(this->m_file.filename()->string());
 
-    m_renameInput->setString(name);
-    updateRenameButtons();
+    this->m_renameInput->setString(name);
+    this->updateRenameButtons();
 
-    m_buttonMenu->setVisible(false);
-    m_renameInput->setVisible(true);
-    m_renameMenu->setVisible(true);
-    m_renameInput->focus();
+    this->m_buttonMenu->setVisible(false);
+    this->m_renameInput->setVisible(true);
+    this->m_renameMenu->setVisible(true);
+    this->m_renameInput->focus();
 }
 
+// Restores the normal action row and hides the rename bar.
 void BackgroundPreviewPopup::exitRenameMode() {
-    if (m_renameInput) {
-        m_renameInput->defocus();
-        m_renameInput->setVisible(false);
+    if (this->m_renameInput) {
+        this->m_renameInput->unfocus();
+        this->m_renameInput->setVisible(false);
     }
-    if (m_renameMenu)
-        m_renameMenu->setVisible(false);
-    if (m_buttonMenu)
-        m_buttonMenu->setVisible(true);
+    if (this->m_renameMenu)
+        this->m_renameMenu->setVisible(false);
+    if (this->m_buttonMenu)
+        this->m_buttonMenu->setVisible(true);
 }
 
 void BackgroundPreviewPopup::onRename(cocos2d::CCObject*) {
-    enterRenameMode();
+    this->enterRenameMode();
 }
 
 void BackgroundPreviewPopup::onRenameConfirm(cocos2d::CCObject*) {
-    if (!m_renameInput)
+    if (!this->m_renameInput)
         return;
 
-    auto name = truncateName(trimAscii(m_renameInput->getString()));
+    auto name = truncateName(trimAscii(this->m_renameInput->getString()));
     if (name.empty()) {
-        exitRenameMode();
+        this->exitRenameMode();
         return;
     }
 
     // Only the display name is saved; the file on disk keeps its name.
-    auto savedPath = pathToSaved(m_file);
+    auto savedPath = pathToSaved(this->m_file);
     setDisplayName(savedPath, name);
     (void)Mod::get()->saveData();
 
     this->setTitle(name);
-    if (m_owner) {
-        m_owner->updateCurrentPreview();
-        m_owner->rebuildList(true);
+    if (this->m_owner) {
+        this->m_owner->updateCurrentPreview();
+        this->m_owner->rebuildList(true);
     }
 
-    exitRenameMode();
+    this->exitRenameMode();
 }
 
 // Defined further below; declared here so the expand action can re-resolve
@@ -873,24 +946,24 @@ static cocos2d::ccColor3B backgroundTintFor(cocos2d::CCNode* layer) {
 }
 
 void BackgroundPreviewPopup::onExpand(cocos2d::CCObject*) {
-    if (!m_owner)
+    if (!this->m_owner)
         return;
 
-    auto savedPath = pathToSaved(m_file);
+    auto savedPath = pathToSaved(this->m_file);
     auto name = getDisplayName(savedPath);
-    if (name.empty() && m_file.filename())
-        name = displayFileName(m_file.filename()->string());
+    if (name.empty() && this->m_file.filename())
+        name = displayFileName(this->m_file.filename()->string());
 
     // When the selected scope is above Layer (Daily, Level, Map, List, ...),
     // expanding only fills in this interface: the dedicated scope and the
     // interface's Layer entry. Other interfaces keep their own backgrounds.
-    bool scoped = !m_owner->m_scopes.empty()
-        && m_owner->m_scopeIndex < m_owner->m_scopes.size()
-        && m_owner->m_scopes[m_owner->m_scopeIndex].tier > 0;
+    bool scoped = !this->m_owner->m_scopes.empty()
+        && this->m_owner->m_scopeIndex < this->m_owner->m_scopes.size()
+        && this->m_owner->m_scopes[this->m_owner->m_scopeIndex].tier > 0;
 
     if (scoped) {
         std::string layerScopeKey;
-        for (auto const& scope : m_owner->m_scopes) {
+        for (auto const& scope : this->m_owner->m_scopes) {
             if (scope.tier == 0) {
                 layerScopeKey = scope.key;
                 break;
@@ -901,55 +974,55 @@ void BackgroundPreviewPopup::onExpand(cocos2d::CCObject*) {
             "Expand Background",
             fmt::format(
                 "Are you sure to expand this background to all of <cy>{}</c>?",
-                m_owner->m_layerDisplay
+                this->m_owner->m_layerDisplay
             ),
             "Cancel", "Expand",
             420.f,
             [this, savedPath, layerScopeKey](FLAlertLayer*, bool confirmed) {
-                if (!confirmed || !m_owner)
+                if (!confirmed || !this->m_owner)
                     return;
 
                 // Write the dedicated scope and the interface's Layer entry,
                 // leaving every other interface untouched.
-                setSavedBackground(m_owner->m_layerKey, savedPath);
+                setSavedBackground(this->m_owner->m_layerKey, savedPath);
                 if (!layerScopeKey.empty()
-                    && layerScopeKey != m_owner->m_layerKey) {
+                    && layerScopeKey != this->m_owner->m_layerKey) {
                     setSavedBackground(layerScopeKey, savedPath);
                 }
                 (void)Mod::get()->saveData();
 
-                if (m_owner->m_bgSprite) {
+                if (this->m_owner->m_bgSprite) {
                     // Re-resolve what is actually in effect after writing, so
                     // the screen matches the Current preview even if a
                     // higher-priority scope still overrides this one.
                     std::string effectiveSaved;
                     auto effective = effectiveScopeFor(
-                        m_owner->m_scopes, m_owner->m_layerKey, effectiveSaved
+                        this->m_owner->m_scopes, this->m_owner->m_layerKey, effectiveSaved
                     );
                     auto path = savedToPath(effectiveSaved);
                     if (!path.empty() && path.exists()
-                        && applyImageToSprite(m_owner->m_bgSprite, path)) {
+                        && applyImageToSprite(this->m_owner->m_bgSprite, path)) {
                         if (effective) {
                             setBackgroundTag(
-                                m_owner->m_bgSprite, effective->key
+                                this->m_owner->m_bgSprite, effective->key
                             );
                         }
-                        m_owner->m_bgSprite->setColor(
-                            backgroundTintFor(m_owner->m_targetLayer)
+                        this->m_owner->m_bgSprite->setColor(
+                            backgroundTintFor(this->m_owner->m_targetLayer)
                         );
                     }
                     else {
-                        restoreDefaultBackground(m_owner->m_bgSprite);
+                        restoreDefaultBackground(this->m_owner->m_bgSprite);
                     }
                 }
 
-                m_owner->updateCurrentPreview();
-                m_owner->updateScopeUi();
-                m_owner->rebuildList(true);
+                this->m_owner->updateCurrentPreview();
+                this->m_owner->updateScopeUi();
+                this->m_owner->rebuildList(true);
 
-                updateApplyIcon();
+                this->updateApplyIcon();
                 Notification::create(
-                    fmt::format("Expanded to all of {}", m_owner->m_layerDisplay),
+                    fmt::format("Expanded to all of {}", this->m_owner->m_layerDisplay),
                     NotificationIcon::Success
                 )->show();
             }
@@ -967,31 +1040,31 @@ void BackgroundPreviewPopup::onExpand(cocos2d::CCObject*) {
         "Cancel", "Apply",
         420.f,
         [this, savedPath](FLAlertLayer*, bool confirmed) {
-            if (!confirmed || !m_owner)
+            if (!confirmed || !this->m_owner)
                 return;
 
-            if (m_owner->m_bgSprite) {
-                if (!applyImageToSprite(m_owner->m_bgSprite, m_file)) {
+            if (this->m_owner->m_bgSprite) {
+                if (!applyImageToSprite(this->m_owner->m_bgSprite, this->m_file)) {
                     Notification::create(
                         "Failed to load image", NotificationIcon::Error
                     )->show();
                     return;
                 }
-                setBackgroundTag(m_owner->m_bgSprite, m_owner->m_layerKey);
-                m_owner->m_bgSprite->setColor(ccc3(255, 255, 255));
+                setBackgroundTag(this->m_owner->m_bgSprite, this->m_owner->m_layerKey);
+                this->m_owner->m_bgSprite->setColor(ccc3(255, 255, 255));
             }
 
             auto backgrounds = getSavedBackgrounds();
-            backgrounds[m_owner->m_layerKey] = savedPath;
+            backgrounds[this->m_owner->m_layerKey] = savedPath;
             for (auto& entry : backgrounds)
                 entry.second = savedPath;
             Mod::get()->setSavedValue("backgrounds", backgrounds);
             (void)Mod::get()->saveData();
 
-            m_owner->updateCurrentPreview();
-            m_owner->rebuildList(true);
+            this->m_owner->updateCurrentPreview();
+            this->m_owner->rebuildList(true);
 
-            updateApplyIcon();
+            this->updateApplyIcon();
             Notification::create(
                 "Applied to all interfaces", NotificationIcon::Success
             )->show();
@@ -1000,25 +1073,25 @@ void BackgroundPreviewPopup::onExpand(cocos2d::CCObject*) {
 }
 
 void BackgroundPreviewPopup::onCyclePlacement(cocos2d::CCObject*) {
-    auto placement = getImagePlacementForFile(m_file);
+    auto placement = getImagePlacementForFile(this->m_file);
     switch (placement) {
         case ImagePlacement::Stretch: placement = ImagePlacement::Fit; break;
         case ImagePlacement::Fit: placement = ImagePlacement::Fill; break;
         case ImagePlacement::Fill: placement = ImagePlacement::Stretch; break;
     }
-    setImagePlacementForFile(m_file, placement);
+    setImagePlacementForFile(this->m_file, placement);
     (void)Mod::get()->saveData();
 
     // Keep the preview window in sync with the placement mode.
-    updateImageLayout();
+    this->updateImageLayout();
 
     // Re-apply the current background so the new placement shows immediately.
-    if (m_owner) {
-        auto saved = getSavedBackground(m_owner->m_layerKey);
-        if (!saved.empty() && m_owner->m_bgSprite) {
+    if (this->m_owner) {
+        auto saved = getSavedBackground(this->m_owner->m_layerKey);
+        if (!saved.empty() && this->m_owner->m_bgSprite) {
             auto path = savedToPath(saved);
             if (!path.empty() && path.exists())
-                applyImageToSprite(m_owner->m_bgSprite, path);
+                applyImageToSprite(this->m_owner->m_bgSprite, path);
         }
     }
 
@@ -1029,22 +1102,22 @@ void BackgroundPreviewPopup::onCyclePlacement(cocos2d::CCObject*) {
 }
 
 void BackgroundPreviewPopup::onApply(cocos2d::CCObject*) {
-    if (!m_owner)
+    if (!this->m_owner)
         return;
 
-    if (isApplied())
-        m_owner->clearBackground();
+    if (this->isApplied())
+        this->m_owner->clearBackground();
     else
-        m_owner->applyFile(m_file);
+        this->m_owner->applyFile(this->m_file);
 
-    updateApplyIcon();
+    this->updateApplyIcon();
 }
 
 void BackgroundPreviewPopup::onDelete(cocos2d::CCObject*) {
-    auto savedPath = pathToSaved(m_file);
+    auto savedPath = pathToSaved(this->m_file);
     auto name = getDisplayName(savedPath);
-    if (name.empty() && m_file.filename())
-        name = displayFileName(m_file.filename()->string());
+    if (name.empty() && this->m_file.filename())
+        name = displayFileName(this->m_file.filename()->string());
 
     createQuickPopup(
         "Delete Image",
@@ -1055,13 +1128,13 @@ void BackgroundPreviewPopup::onDelete(cocos2d::CCObject*) {
             if (!confirmed)
                 return;
 
-            if (!deleteImageFile(m_file)) {
+            if (!deleteImageFile(this->m_file)) {
                 Notification::create("Failed to delete file", NotificationIcon::Error)->show();
                 return;
             }
 
-            if (m_owner)
-                m_owner->forgetFile(m_file);
+            if (this->m_owner)
+                this->m_owner->forgetFile(this->m_file);
 
             Notification::create("File deleted", NotificationIcon::Success)->show();
             this->onClose(nullptr);
@@ -1069,35 +1142,28 @@ void BackgroundPreviewPopup::onDelete(cocos2d::CCObject*) {
     );
 }
 
-void BackgroundPreviewPopup::onFavorite(cocos2d::CCObject*) {
-    bool favorite = toggleFavorite(pathToSaved(m_file));
-
-    if (m_favoriteIcon) {
-        auto icon = favorite ? "gj_heartOn_001.png" : "gj_heartOff_001.png";
-        if (auto frame = CCSpriteFrameCache::get()->spriteFrameByName(icon))
-            m_favoriteIcon->setDisplayFrame(frame);
-    }
-
-    (void)Mod::get()->saveData();
-    if (m_owner)
-        m_owner->rebuildList();
-
-    Notification::create(
-        favorite ? "Added to favorites" : "Removed from favorites",
-        NotificationIcon::Info
-    )->show();
-}
-
 void BackgroundPreviewPopup::onRefresh(cocos2d::CCObject*) {
-    if (m_owner) {
-        m_owner->refreshFile(m_file);
+    if (this->m_owner) {
+        this->m_owner->refreshFile(this->m_file);
     }
     else {
-        CCTextureCache::sharedTextureCache()->removeTextureForKey(m_file.string().c_str());
+        CCTextureCache::sharedTextureCache()->removeTextureForKey(this->m_file.string().c_str());
     }
 
-    loadImage();
+    this->loadImage();
     Notification::create("Image refreshed", NotificationIcon::Success)->show();
+}
+
+// Opens the replacement picker: every interface whose saved background uses
+// another image is switched to this image. The other image may already be
+// gone, which is how a stale saved entry gets merged away.
+void BackgroundPreviewPopup::onHandover(cocos2d::CCObject*) {
+    if (!this->m_owner)
+        return;
+
+    if (auto popup = BackgroundSwapPopup::create(this->m_file, this->m_owner, this)) {
+        popup->show();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1278,8 @@ static char const* extraLayerSettingKey(cocos2d::CCNode* layer) {
     return nullptr;
 }
 
+// True when the Current area should show no thumbnail: Extra Layers interface
+// whose background display is off and that has no saved image either.
 static bool shouldHideDefaultPreview(
     cocos2d::CCNode* layer,
     std::string const& saved
@@ -1779,6 +1847,8 @@ static bool inLevelAreaScreen() {
     return false;
 }
 
+// Whether the game is currently showing its loading screen (which the picker
+// cannot preview in place, see the keybind handler in main.cpp).
 bool isLoadingScreen() {
     auto scene = CCDirector::sharedDirector()->getRunningScene();
     if (!scene || !scene->getChildren())
@@ -1791,6 +1861,9 @@ bool isLoadingScreen() {
     return false;
 }
 
+// Whether the background picker can be opened on the current screen: not in
+// gameplay/editor, and only on screens that have an editable background (or
+// where an Extra Layers option can add one).
 bool canOpenBackgroundPopup() {
     if (PlayLayer::get() || LevelEditorLayer::get())
         return false;
@@ -1820,139 +1893,6 @@ bool canOpenBackgroundPopup() {
 // BackgroundPopup
 // ---------------------------------------------------------------------------
 
-// One-time migration from the old storage layout (raw level IDs, gauntlet map
-// names and editor level/list names as keys, "~/" path prefixes) to the ID
-// based keys ("le-", "li-", "g-") and plain relative paths.
-//
-// Runs from the scene listener (once the game managers exist) and again from
-// BackgroundPopup::init as a fallback; the "storage-migrated-v2" flag makes it
-// idempotent. While migrating:
-//   - raw numeric keys become "le-<id>" (or "li-<id>" if a saved list uses it)
-//   - gauntlet map names become "g-<lowercase name>"
-//   - old editor level/list names are resolved through LocalLevelManager and
-//     the optional Editor Level ID API; entries whose name no longer exists
-//     are dropped (the user allowed clearing them)
-//   - "~/" / "config/" prefixes are stripped from all stored paths
-static void migrateBackgroundStorage() {
-    if (Mod::get()->getSavedValue<bool>("storage-migrated-v2", false))
-        return;
-
-    auto backgrounds = getSavedBackgrounds();
-    if (backgrounds.empty()) {
-        Mod::get()->setSavedValue("storage-migrated-v2", true);
-        return;
-    }
-
-    std::map<std::string, std::string> migrated;
-    std::map<std::string, std::string> names; // old name keys -> path
-
-    auto isKnownKey = [](std::string const& key) {
-        if (std::find(INTERFACE_KEYS.begin(), INTERFACE_KEYS.end(), key)
-            != INTERFACE_KEYS.end()) {
-            return true;
-        }
-        if (key.starts_with("le-") || key.starts_with("li-")
-            || key.starts_with("g-")) {
-            return true;
-        }
-        // Unknown interface classes are still kept.
-        if (key.ends_with("Layer"))
-            return true;
-        return key == "daily" || key == "weekly" || key == "event"
-            || key == "gauntlet";
-    };
-
-    auto manager = GameLevelManager::sharedState();
-
-    for (auto const& [key, value] : backgrounds) {
-        auto canonical = canonicalSavedPath(value);
-
-        if (isKnownKey(key)) {
-            migrated[key] = canonical;
-            continue;
-        }
-
-        bool numeric = !key.empty() && std::all_of(
-            key.begin(), key.end(),
-            [](unsigned char c) { return std::isdigit(c) != 0; }
-        );
-        if (numeric) {
-            char* end = nullptr;
-            long id = std::strtol(key.c_str(), &end, 10);
-            bool isList = manager
-                && manager->getSavedLevelList(static_cast<int>(id)) != nullptr;
-            migrated[(isList ? "li-" : "le-") + key] = canonical;
-            continue;
-        }
-
-        if (std::find(gauntletIndex.begin(), gauntletIndex.end(), key)
-            != gauntletIndex.end()) {
-            migrated[gauntletBackgroundKey(key)] = canonical;
-            continue;
-        }
-
-        // Likely an old editor level / list name; resolve to an editor ID.
-        names[key] = canonical;
-    }
-
-    if (!names.empty()) {
-        auto local = LocalLevelManager::sharedState();
-        // If the local level store has not been initialized yet, retry on the
-        // next scene instead of dropping the old entries.
-        if (!local || (!local->m_localLevels && !local->m_localLists))
-            return;
-
-        if (local->m_localLevels) {
-            for (auto level : CCArrayExt<GJGameLevel*>(local->m_localLevels)) {
-                auto it = names.find(level->m_levelName);
-                if (it == names.end())
-                    continue;
-                auto key = levelBackgroundKey(level);
-                if (!key.empty() && !migrated.contains(key))
-                    migrated[key] = it->second;
-            }
-        }
-        if (local->m_localLists) {
-            for (auto list : CCArrayExt<GJLevelList*>(local->m_localLists)) {
-                auto it = names.find(list->m_listName);
-                if (it == names.end())
-                    continue;
-                auto key = listBackgroundKey(list);
-                if (!key.empty() && !migrated.contains(key))
-                    migrated[key] = it->second;
-            }
-        }
-    }
-
-    // Drop empty dedicated entries left behind by the old "clear" behaviour.
-    std::erase_if(migrated, [](auto const& entry) {
-        bool dedicated = entry.first.starts_with("le-")
-            || entry.first.starts_with("li-")
-            || entry.first.starts_with("g-");
-        return dedicated && entry.second.empty();
-    });
-
-    Mod::get()->setSavedValue("backgrounds", migrated);
-
-    auto storedNames = Mod::get()->getSavedValue<std::map<std::string, std::string>>(
-        "display-names"
-    );
-    std::map<std::string, std::string> canonicalNames;
-    for (auto const& [key, value] : storedNames)
-        canonicalNames[canonicalSavedPath(key)] = value;
-    Mod::get()->setSavedValue("display-names", canonicalNames);
-
-    auto storedFavorites = Mod::get()->getSavedValue<std::vector<std::string>>(
-        "favorites"
-    );
-    for (auto& entry : storedFavorites)
-        entry = canonicalSavedPath(entry);
-    Mod::get()->setSavedValue("favorites", storedFavorites);
-
-    Mod::get()->setSavedValue("storage-migrated-v2", true);
-    (void)Mod::get()->saveData();
-}
-
 BackgroundPopup* BackgroundPopup::create() {
     auto ret = new BackgroundPopup();
     if (ret && ret->init()) {
@@ -1967,104 +1907,103 @@ bool BackgroundPopup::init() {
     if (!Popup::init(420.f, 280.f))
         return false;
 
-    // Existing saves may still use the old keys / path prefixes.
-    migrateBackgroundStorage();
+    this->m_loadingSettings = inLevelAreaScreen();
 
-    m_loadingSettings = inLevelAreaScreen();
-
-    if (m_loadingSettings) {
+    if (this->m_loadingSettings) {
         // Opened from the platformer level areas: the picker edits the loading
         // screen background instead of anything on the current screen.
-        m_layerDisplay = "LoadingLayer";
-        m_layerKey = "LoadingLayer";
+        this->m_layerDisplay = "LoadingLayer";
+        this->m_layerKey = "LoadingLayer";
     }
     else {
-        m_targetLayer = findCurrentLayer();
+        this->m_targetLayer = findCurrentLayer();
 
         // Safety net for the mod browser: if the scene listener has not run
         // yet, attach the background under ModsLayer before looking it up.
-        if (m_targetLayer && interfaceClassName(m_targetLayer) == "ModsLayer")
-            attachModsLayerBackground(m_targetLayer);
+        if (this->m_targetLayer && interfaceClassName(this->m_targetLayer) == "ModsLayer")
+            attachModsLayerBackground(this->m_targetLayer);
 
-        m_bgSprite = findCurrentBackground(m_targetLayer);
+        this->m_bgSprite = findCurrentBackground(this->m_targetLayer);
 
-        m_layerDisplay = interfaceClassName(m_targetLayer);
-        if (m_layerDisplay.empty())
-            m_layerDisplay = "current screen";
+        this->m_layerDisplay = interfaceClassName(this->m_targetLayer);
+        if (this->m_layerDisplay.empty())
+            this->m_layerDisplay = "current screen";
 
         // Interfaces whose background comes from an Extra Layers option must
         // only ever edit the covering background this mod created. While the
         // option is off (or that node is missing) applying offers to turn the
         // option on and create it instead of touching the game's own node.
-        if (auto setting = extraLayerSettingKey(m_targetLayer)) {
+        if (auto setting = extraLayerSettingKey(this->m_targetLayer)) {
             std::string ourID = "background"_spr;
-            bool ours = m_bgSprite && m_bgSprite->getID() == ourID;
+            bool ours = this->m_bgSprite && this->m_bgSprite->getID() == ourID;
             if (!Mod::get()->getSettingValue<bool>(setting) || !ours)
-                m_bgSprite = nullptr;
+                this->m_bgSprite = nullptr;
         }
 
-        m_layerKey = backgroundTag(m_bgSprite);
-        if (m_layerKey.empty())
-            m_layerKey = extraLayerSavedKey(m_targetLayer);
-        if (m_layerKey.empty())
-            m_layerKey = interfaceClassName(m_targetLayer);
-        if (m_layerKey.empty())
-            m_layerKey = "unknown";
+        this->m_layerKey = backgroundTag(this->m_bgSprite);
+        if (this->m_layerKey.empty())
+            this->m_layerKey = extraLayerSavedKey(this->m_targetLayer);
+        if (this->m_layerKey.empty())
+            this->m_layerKey = interfaceClassName(this->m_targetLayer);
+        if (this->m_layerKey.empty())
+            this->m_layerKey = "unknown";
 
-        m_scopes = backgroundScopesForLayer(m_targetLayer);
-        if (!m_scopes.empty()) {
-            auto tag = backgroundTag(m_bgSprite);
-            m_scopeIndex = 0;
-            for (size_t i = 0; i < m_scopes.size(); ++i) {
-                if (m_scopes[i].key == tag) {
-                    m_scopeIndex = i;
+        this->m_scopes = backgroundScopesForLayer(this->m_targetLayer);
+        if (!this->m_scopes.empty()) {
+            auto tag = backgroundTag(this->m_bgSprite);
+            this->m_scopeIndex = 0;
+            for (size_t i = 0; i < this->m_scopes.size(); ++i) {
+                if (this->m_scopes[i].key == tag) {
+                    this->m_scopeIndex = i;
                     break;
                 }
             }
-            m_layerKey = m_scopes[m_scopeIndex].key;
+            this->m_layerKey = this->m_scopes[this->m_scopeIndex].key;
         }
     }
 
     // The title is the interface this picker is editing, e.g. "MenuLayer".
-    this->setTitle(m_layerDisplay);
+    this->setTitle(this->m_layerDisplay);
 
     // Current background: preview, file name, scope line and path, compacted
     // towards the top so the toolbar row fits between them and the list.
     // Without a scope line the name and path sit closer together.
-    float nameOffset = m_scopes.empty() ? 96.f : 100.f;
-    float pathOffset = m_scopes.empty() ? 84.f : 80.f;
+    float nameOffset = this->m_scopes.empty() ? 96.f : 100.f;
+    float pathOffset = this->m_scopes.empty() ? 84.f : 80.f;
 
-    m_currentNameLabel = Label::create("", "bigFont.fnt");
-    m_currentNameLabel->setAnchorPoint(ccp(0.f, 0.5f));
-    m_currentNameLabel->setLimitLabelWidth(230.f, 0.36f, 0.15f);
-    m_mainLayer->addChildAtPosition(
-        m_currentNameLabel, Anchor::Center, ccp(-125.f, nameOffset), ccp(0.f, 0.5f)
+    this->m_currentNameLabel = Label::create("", "bigFont.fnt");
+    this->m_currentNameLabel->setAnchorPoint(ccp(0.f, 0.5f));
+    this->m_currentNameLabel->setLimitLabelWidth(230.f, 0.36f, 0.15f);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_currentNameLabel, Anchor::Center, ccp(-125.f, nameOffset), ccp(0.f, 0.5f)
     );
 
-    m_scopeDescription = Label::create("", "bigFont.fnt");
-    m_scopeDescription->setAnchorPoint(ccp(0.f, 0.5f));
-    m_scopeDescription->setLimitLabelWidth(230.f, 0.24f, 0.12f);
-    m_mainLayer->addChildAtPosition(
-        m_scopeDescription, Anchor::Center, ccp(-125.f, 90.f), ccp(0.f, 0.5f)
+    this->m_scopeDescription = Label::create("", "bigFont.fnt");
+    this->m_scopeDescription->setAnchorPoint(ccp(0.f, 0.5f));
+    this->m_scopeDescription->setLimitLabelWidth(230.f, 0.24f, 0.12f);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_scopeDescription, Anchor::Center, ccp(-125.f, 90.f), ccp(0.f, 0.5f)
     );
 
-    m_currentPathLabel = Label::create("", "bigFont.fnt");
-    m_currentPathLabel->setAnchorPoint(ccp(0.f, 0.5f));
-    m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
-    m_mainLayer->addChildAtPosition(
-        m_currentPathLabel, Anchor::Center, ccp(-125.f, pathOffset), ccp(0.f, 0.5f)
+    this->m_currentPathLabel = Label::create("", "bigFont.fnt");
+    this->m_currentPathLabel->setAnchorPoint(ccp(0.f, 0.5f));
+    this->m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_currentPathLabel, Anchor::Center, ccp(-125.f, pathOffset), ccp(0.f, 0.5f)
     );
 
-    updateCurrentPreview();
+    this->updateCurrentPreview();
 
     // Name filter plus its toggle, favorites and rescan buttons on one row.
     // The node stays unscaled so the caret lines up with the clicked text
     // position; only its background and font are drawn at 80%. It is wider
     // than before because the folder/refresh buttons moved to the top-right
     // corner: it now spans x 20..340 and leaves the two toggles at 356/388.
-    m_filterInput = TextInput::create(320.f, "Filter name or path", "bigFont.fnt");
-    shrinkTextInputVisuals(m_filterInput);
-    m_filterInput->setCallback([this](std::string const& text) {
+    // The filter input is wide and its placeholder is long, so draw both the
+    // placeholder and the typed text at the shared compact size.
+    this->m_filterInput = TextInput::create(320.f, "Filter name or path", "bigFont.fnt");
+    shrinkTextInputVisuals(this->m_filterInput, SMALL_TEXT_INPUT_SCALE);
+    this->m_filterInput->setCallback([this](std::string const& text) {
         this->onFilterChanged(text);
     });
     // Allow every printable ASCII character in the filter.
@@ -2072,31 +2011,31 @@ bool BackgroundPopup::init() {
         std::string asciiAllowed;
         for (int c = 32; c <= 126; ++c)
             asciiAllowed.push_back(static_cast<char>(c));
-        m_filterInput->setFilter(std::move(asciiAllowed));
+        this->m_filterInput->setFilter(std::move(asciiAllowed));
     }
-    m_mainLayer->addChildAtPosition(
-        m_filterInput, Anchor::Center, ccp(-30.f, 56.f), ccp(0.5f, 0.5f)
+    this->m_mainLayer->addChildAtPosition(
+        this->m_filterInput, Anchor::Center, ccp(-30.f, 56.f), ccp(0.5f, 0.5f)
     );
 
     auto toolbarMenu = CCMenu::create();
     toolbarMenu->setContentSize({420.f, 280.f});
     toolbarMenu->setAnchorPoint(ccp(0.f, 0.f));
     toolbarMenu->setPosition(ccp(0.f, 0.f));
-    m_mainLayer->addChild(toolbarMenu);
+    this->m_mainLayer->addChild(toolbarMenu);
 
     // Toolbar row: the two filter toggles are right-aligned with the scroll
     // layer (right edge x = 400), so they move to the old folder/refresh
     // slots. The filter input above ends at x = 340, leaving a small gap.
     if (auto button = createToggleButton(
-            "GJ_filterIcon_001.png", m_filterEnabled, this,
-            menu_selector(BackgroundPopup::onToggleFilter), &m_filterToggle)) {
+            "GJ_filterIcon_001.png", this->m_filterEnabled, this,
+            menu_selector(BackgroundPopup::onToggleFilter), &this->m_filterToggle)) {
         button->setPosition(ccp(356.f, 196.f));
         toolbarMenu->addChild(button);
     }
 
     if (auto button = createToggleButton(
-            "gj_heartOn_001.png", m_favoritesOnly, this,
-            menu_selector(BackgroundPopup::onToggleFavorites), &m_favoriteToggle)) {
+            "gj_heartOn_001.png", this->m_favoritesOnly, this,
+            menu_selector(BackgroundPopup::onToggleFavorites), &this->m_favoriteToggle)) {
         button->setPosition(ccp(388.f, 196.f));
         toolbarMenu->addChild(button);
     }
@@ -2122,7 +2061,7 @@ bool BackgroundPopup::init() {
     // Scope toggle for screens with per-level / per-category backgrounds.
     // Sits directly above the favorites filter toggle, capped at toolbar
     // button height so it does not look too tall.
-    if (!m_scopes.empty()) {
+    if (!this->m_scopes.empty()) {
         constexpr float SCOPE_WIDTH = 68.f;
         float scopeHeight = fitToScreenAspect(56.f, 24.f).height;
 
@@ -2135,13 +2074,13 @@ bool BackgroundPopup::init() {
             background->setAnchorPoint(ccp(0.5f, 0.5f));
             background->setPosition(ccp(SCOPE_WIDTH / 2.f, scopeHeight / 2.f));
             scopeNode->addChild(background);
-            m_scopeBg = background;
+            this->m_scopeBg = background;
         }
 
-        m_scopeLabel = Label::create(m_scopes[m_scopeIndex].label, "bigFont.fnt");
-        m_scopeLabel->setLimitLabelWidth(SCOPE_WIDTH - 8.f, 0.35f, 0.2f);
-        m_scopeLabel->setPosition(ccp(SCOPE_WIDTH / 2.f, scopeHeight / 2.f));
-        scopeNode->addChild(m_scopeLabel);
+        this->m_scopeLabel = Label::create(this->m_scopes[this->m_scopeIndex].label, "bigFont.fnt");
+        this->m_scopeLabel->setLimitLabelWidth(SCOPE_WIDTH - 8.f, 0.35f, 0.2f);
+        this->m_scopeLabel->setPosition(ccp(SCOPE_WIDTH / 2.f, scopeHeight / 2.f));
+        scopeNode->addChild(this->m_scopeLabel);
 
         auto item = CCMenuItemSpriteExtra::create(
             scopeNode, this, menu_selector(BackgroundPopup::onCycleScope)
@@ -2151,32 +2090,36 @@ bool BackgroundPopup::init() {
         toolbarMenu->addChild(item);
     }
 
-    updateScopeUi();
+    this->updateScopeUi();
 
-    m_list = ScrollLayer::create({380.f, 160.f});
-    m_list->m_contentLayer->setLayout(ScrollLayer::createDefaultListLayout(4.f));
-    m_list->setTouchEnabled(true);
+    this->m_list = ScrollLayer::create({380.f, 160.f});
+    this->m_list->m_contentLayer->setLayout(ScrollLayer::createDefaultListLayout(4.f));
+    this->m_list->setTouchEnabled(true);
     // ScrollLayer is a CCLayer and ignores its anchor point, so position its
     // bottom-left corner relative to the popup centre.
-    m_mainLayer->addChildAtPosition(
-        m_list, Anchor::Center, ccp(-190.f, -124.f), ccp(0.f, 0.f)
+    this->m_mainLayer->addChildAtPosition(
+        this->m_list, Anchor::Center, ccp(-190.f, -124.f), ccp(0.f, 0.f)
     );
 
-    auto scrollbar = Scrollbar::create(m_list);
-    m_mainLayer->addChildAtPosition(
+    auto scrollbar = Scrollbar::create(this->m_list);
+    this->m_mainLayer->addChildAtPosition(
         scrollbar, Anchor::Center, ccp(197.f, -44.f), ccp(0.5f, 0.5f)
     );
 
-    m_spinner = LoadingSpinner::create(40.f);
-    m_mainLayer->addChildAtPosition(
-        m_spinner, Anchor::Center, ccp(0.f, -44.f), ccp(0.5f, 0.5f)
+    this->m_spinner = LoadingSpinner::create(40.f);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_spinner, Anchor::Center, ccp(0.f, -44.f), ccp(0.5f, 0.5f)
     );
 
-    m_scanning = true;
-    startScan();
+    this->m_scanning = true;
+    this->startScan();
     return true;
 }
 
+// Walks the config folder on a worker thread and validates every image
+// (decode test), then hands the sorted list back to the main thread. Keeping
+// the directory walk and decoding off the main thread avoids a freeze when
+// the folder contains many large wallpapers.
 void BackgroundPopup::startScan() {
     auto dir = configDir();
 
@@ -2204,41 +2147,49 @@ void BackgroundPopup::startScan() {
     }).detach();
 }
 
+// Main-thread completion of startScan(): stop the spinner, keep the result
+// and build the list.
 void BackgroundPopup::onScanFinished(std::vector<asp::fs::Path> files) {
-    m_scanning = false;
+    this->m_scanning = false;
 
-    if (m_spinner) {
-        m_spinner->removeFromParent();
-        m_spinner = nullptr;
+    if (this->m_spinner) {
+        this->m_spinner->removeFromParent();
+        this->m_spinner = nullptr;
     }
 
-    m_files = std::move(files);
-    rebuildList();
+    this->m_files = std::move(files);
+    // Every newly discovered file gets a display name right away (the file
+    // name), so later the "replace" popup can list it even after it is gone.
+    ensureDisplayNames(this->m_files);
+    this->rebuildList();
 }
 
+// Re-creates the scroll layer's rows from m_files, applying the favorites and
+// text filters. `preserveScroll` keeps the current offset so applying an image
+// from a row does not jump the list back to the top.
 void BackgroundPopup::rebuildList(bool preserveScroll) {
-    if (!m_list || !m_list->m_contentLayer)
+    if (!this->m_list || !this->m_list->m_contentLayer)
         return;
 
     // Applying a background from a cell should not jump back to the top.
-    float scrollFromTop = preserveScroll ? m_list->getScrollFromTop() : 0.f;
+    float scrollFromTop = preserveScroll ? this->m_list->getScrollFromTop() : 0.f;
 
-    auto content = m_list->m_contentLayer;
+    auto content = this->m_list->m_contentLayer;
     content->removeAllChildren();
-    if (m_emptyLabel) {
-        m_emptyLabel->removeFromParent();
-        m_emptyLabel = nullptr;
+    if (this->m_emptyLabel) {
+        this->m_emptyLabel->removeFromParent();
+        this->m_emptyLabel = nullptr;
     }
-    m_visibleFiles.clear();
+    this->m_visibleFiles.clear();
 
-    auto filter = lowerAscii(m_filterText);
+    auto filter = lowerAscii(this->m_filterText);
 
-    for (auto const& file : m_files) {
+    for (auto const& file : this->m_files) {
         auto savedPath = pathToSaved(file);
-        if (m_favoritesOnly && !isFavorite(savedPath))
+        if (this->m_favoritesOnly && !isFavorite(savedPath))
             continue;
 
-        if (m_filterEnabled && !filter.empty()) {
+        if (this->m_filterEnabled && !filter.empty()) {
             // Match what the list actually shows: the custom display name when
             // one is set, otherwise the file name. The relative path is also
             // searched so a folder name can be used as a filter.
@@ -2255,39 +2206,42 @@ void BackgroundPopup::rebuildList(bool preserveScroll) {
                 continue;
         }
 
-        int index = static_cast<int>(m_visibleFiles.size());
-        m_visibleFiles.push_back(file);
-        content->addChild(createCell(file, index));
+        int index = static_cast<int>(this->m_visibleFiles.size());
+        this->m_visibleFiles.push_back(file);
+        content->addChild(this->createCell(file, index));
     }
 
-    if (m_visibleFiles.empty()) {
+    if (this->m_visibleFiles.empty()) {
         char const* message = "No images found in the config folder";
-        if (m_favoritesOnly)
+        if (this->m_favoritesOnly)
             message = "No favorite images";
-        if (m_filterEnabled && !filter.empty())
+        if (this->m_filterEnabled && !filter.empty())
             message = "No matching images";
 
         // Center the hint in the scroll layer viewport instead of placing it
         // in the (empty) scrollable content.
-        m_emptyLabel = Label::create(message, "bigFont.fnt");
-        m_emptyLabel->setScale(0.45f);
-        m_emptyLabel->setColor(ccc3(180, 180, 180));
-        m_emptyLabel->setAnchorPoint(ccp(0.5f, 0.5f));
-        m_list->addChild(m_emptyLabel);
-        m_emptyLabel->setPosition(ccp(
-            m_list->getContentSize().width / 2.f,
-            m_list->getContentSize().height / 2.f
+        this->m_emptyLabel = Label::create(message, "bigFont.fnt");
+        this->m_emptyLabel->setScale(0.45f);
+        this->m_emptyLabel->setColor(ccc3(180, 180, 180));
+        this->m_emptyLabel->setAnchorPoint(ccp(0.5f, 0.5f));
+        this->m_list->addChild(this->m_emptyLabel);
+        this->m_emptyLabel->setPosition(ccp(
+            this->m_list->getContentSize().width / 2.f,
+            this->m_list->getContentSize().height / 2.f
         ));
     }
 
     content->updateLayout();
     if (preserveScroll)
-        m_list->scrollToFromTop(scrollFromTop);
+        this->m_list->scrollToFromTop(scrollFromTop);
     else
-        m_list->scrollToTop();
+        this->m_list->scrollToTop();
 }
 
 // Semi-transparent cell background using the game's own square02_001.png.
+// Alternating translucent black backing shared by the picker's cells and the
+// replacement popup's rows. Falls back to CCLayerColor if the NineSlice frame is
+// unavailable.
 static cocos2d::CCNode* createCellBackground(float width, float height, int index) {
     if (auto scale9 = NineSlice::create("square02_001.png")) {
         scale9->setContentSize({width, height});
@@ -2303,6 +2257,10 @@ static cocos2d::CCNode* createCellBackground(float width, float height, int inde
     );
 }
 
+// One row of the picker: a black striped backing, a small thumbnail, the
+// custom display name (or file name), the relative path, and the favorite /
+// preview / apply buttons. `index` is the position in m_visibleFiles and is
+// stored as the buttons' tag so callbacks can recover the file.
 cocos2d::CCNode* BackgroundPopup::createCell(asp::fs::Path const& file, int index) {
     constexpr float CELL_WIDTH = 380.f;
     constexpr float CELL_HEIGHT = 30.f;
@@ -2376,7 +2334,7 @@ cocos2d::CCNode* BackgroundPopup::createCell(asp::fs::Path const& file, int inde
     cell->addChild(menu);
 
     bool favorite = isFavorite(savedPath);
-    auto currentBackground = getSavedBackground(m_layerKey);
+    auto currentBackground = getSavedBackground(this->m_layerKey);
     // Reflect the saved configuration even while an Extra Layers display is
     // off: applying records the image before offering to enable the display.
     bool inUse = !currentBackground.empty()
@@ -2404,61 +2362,61 @@ cocos2d::CCNode* BackgroundPopup::createCell(asp::fs::Path const& file, int inde
 
 void BackgroundPopup::updateScopeUi() {
     // The button reflects the scope being edited, so it changes when cycling.
-    BackgroundScope selected = m_scopes.empty()
-        ? BackgroundScope{"Layer", m_layerKey, 0}
-        : m_scopes[m_scopeIndex];
+    BackgroundScope selected = this->m_scopes.empty()
+        ? BackgroundScope{"Layer", this->m_layerKey, 0}
+        : this->m_scopes[this->m_scopeIndex];
 
-    if (m_scopeLabel)
-        m_scopeLabel->setString(selected.label.c_str());
-    if (m_scopeBg)
-        m_scopeBg->setColor(scopeTierColor(selected.tier));
+    if (this->m_scopeLabel)
+        this->m_scopeLabel->setString(selected.label.c_str());
+    if (this->m_scopeBg)
+        this->m_scopeBg->setColor(scopeTierColor(selected.tier));
 
     // The description shows which level is actually in effect. It is derived
     // from the effective background, so cycling the scope toggle does not
     // change it.
     std::string effectiveSaved;
-    auto effective = effectiveScopeFor(m_scopes, m_layerKey, effectiveSaved);
+    auto effective = effectiveScopeFor(this->m_scopes, this->m_layerKey, effectiveSaved);
     BackgroundScope shown = effective
         ? *effective
-        : BackgroundScope{"Layer", m_layerKey, 0};
+        : BackgroundScope{"Layer", this->m_layerKey, 0};
 
-    if (m_scopeDescription) {
+    if (this->m_scopeDescription) {
         // Only screens with several editable background scopes show the
         // description line; plain interfaces leave it hidden.
-        m_scopeDescription->setVisible(!m_scopes.empty());
-        if (!m_scopes.empty()) {
-            m_scopeDescription->setString(
-                scopeDescriptionText(shown, m_layerDisplay).c_str()
+        this->m_scopeDescription->setVisible(!this->m_scopes.empty());
+        if (!this->m_scopes.empty()) {
+            this->m_scopeDescription->setString(
+                scopeDescriptionText(shown, this->m_layerDisplay).c_str()
             );
-            m_scopeDescription->setColor(scopeTierColor(shown.tier));
+            this->m_scopeDescription->setColor(scopeTierColor(shown.tier));
         }
     }
 }
 
 void BackgroundPopup::updateCurrentPreview() {
-    if (m_currentThumb) {
-        m_currentThumb->removeFromParent();
-        m_currentThumb = nullptr;
+    if (this->m_currentThumb) {
+        this->m_currentThumb->removeFromParent();
+        this->m_currentThumb = nullptr;
     }
 
     // Effective background: the highest-priority scope with an existing saved
     // image, mirroring the tryReplace fallback order in main.cpp.
     std::string saved;
-    effectiveScopeFor(m_scopes, m_layerKey, saved);
+    effectiveScopeFor(this->m_scopes, this->m_layerKey, saved);
 
     // Interfaces controlled by an Extra Layers setting do not display their
     // saved image while the setting is off. The Current area then hides the
     // thumbnail and shows "Disabled" as the path instead of the default file.
-    char const* extraSetting = m_loadingSettings
+    char const* extraSetting = this->m_loadingSettings
         ? "loading-layer"
-        : extraLayerSettingKey(m_targetLayer);
+        : extraLayerSettingKey(this->m_targetLayer);
     bool displayDisabled = extraSetting
         && !Mod::get()->getSettingValue<bool>(extraSetting);
     if (displayDisabled)
         saved.clear();
 
     cocos2d::CCSprite* thumb = nullptr;
-    if (!shouldHideDefaultPreview(m_targetLayer, saved)) {
+    if (!shouldHideDefaultPreview(this->m_targetLayer, saved)) {
         if (!saved.empty()) {
             auto path = savedToPath(saved);
             if (!path.empty() && path.exists())
@@ -2467,8 +2425,8 @@ void BackgroundPopup::updateCurrentPreview() {
 
         // Fall back to the live sprite (default backgrounds, broken saves, and
         // the loading-settings mode where there is no live sprite at all).
-        if (!thumb && m_bgSprite) {
-            if (auto frame = m_bgSprite->displayFrame())
+        if (!thumb && this->m_bgSprite) {
+            if (auto frame = this->m_bgSprite->displayFrame())
                 thumb = CCSprite::createWithSpriteFrame(frame);
         }
     }
@@ -2482,14 +2440,14 @@ void BackgroundPopup::updateCurrentPreview() {
             thumb->setScaleY(target.height / size.height);
         }
 
-        m_currentThumb = thumb;
-        m_mainLayer->addChildAtPosition(
+        this->m_currentThumb = thumb;
+        this->m_mainLayer->addChildAtPosition(
             thumb, Anchor::Center, ccp(-160.f, 90.f), ccp(0.5f, 0.5f)
         );
     }
 
     // First line: the effective background name, or gray "Default".
-    if (m_currentNameLabel) {
+    if (this->m_currentNameLabel) {
         std::string name;
         if (!saved.empty()) {
             name = getDisplayName(saved);
@@ -2503,36 +2461,66 @@ void BackgroundPopup::updateCurrentPreview() {
             name = "Default";
         }
 
-        m_currentNameLabel->setString(name.c_str());
-        m_currentNameLabel->setColor(saved.empty() ? ccc3(190, 190, 190) : ccWHITE);
-        m_currentNameLabel->setLimitLabelWidth(230.f, 0.36f, 0.15f);
+        this->m_currentNameLabel->setString(name.c_str());
+        this->m_currentNameLabel->setColor(saved.empty() ? ccc3(190, 190, 190) : ccWHITE);
+        this->m_currentNameLabel->setLimitLabelWidth(230.f, 0.36f, 0.15f);
     }
 
     // Third line: the applied path (white/gold), the default material (green)
     // or "Disabled" in red when an Extra Layers display is turned off.
-    if (m_currentPathLabel) {
+    if (this->m_currentPathLabel) {
         bool custom = !saved.empty();
-        if (m_pathLabelGold != custom) {
-            m_currentPathLabel->setFont(custom ? "goldFont.fnt" : "bigFont.fnt");
-            m_pathLabelGold = custom;
+        if (this->m_pathLabelGold != custom) {
+            this->m_currentPathLabel->setFont(custom ? "goldFont.fnt" : "bigFont.fnt");
+            this->m_pathLabelGold = custom;
         }
 
         if (displayDisabled) {
-            m_currentPathLabel->setString("Disabled");
-            m_currentPathLabel->setColor(ccc3(255, 0, 0));
-            m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
+            this->m_currentPathLabel->setString("Disabled");
+            this->m_currentPathLabel->setColor(ccc3(255, 0, 0));
+            this->m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
         }
         else if (custom) {
-            m_currentPathLabel->setString(displayPathWithoutRoot(saved).c_str());
-            m_currentPathLabel->setColor(ccWHITE);
-            m_currentPathLabel->setLimitLabelWidth(230.f, 0.35f, 0.15f);
+            this->m_currentPathLabel->setString(displayPathWithoutRoot(saved).c_str());
+            this->m_currentPathLabel->setColor(ccWHITE);
+            this->m_currentPathLabel->setLimitLabelWidth(230.f, 0.35f, 0.15f);
         }
         else {
-            m_currentPathLabel->setString("GJ_gradientBG.png");
-            m_currentPathLabel->setColor(ccc3(0, 255, 0));
-            m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
+            this->m_currentPathLabel->setString("GJ_gradientBG.png");
+            this->m_currentPathLabel->setColor(ccc3(0, 255, 0));
+            this->m_currentPathLabel->setLimitLabelWidth(230.f, 0.28f, 0.15f);
         }
     }
+}
+
+std::string BackgroundPopup::effectiveSavedPath() {
+    std::string saved;
+    effectiveScopeFor(this->m_scopes, this->m_layerKey, saved);
+    return saved;
+}
+
+void BackgroundPopup::reapplyEffectiveBackground() {
+    // A replacement rewrote the saved entries; whatever is now in effect for
+    // the edited scope (usually the replacement image) has to be shown live.
+    if (this->m_bgSprite) {
+        std::string effectiveSaved;
+        auto effective = effectiveScopeFor(this->m_scopes, this->m_layerKey, effectiveSaved);
+        auto path = savedToPath(effectiveSaved);
+
+        if (!path.empty() && path.exists()
+            && applyImageToSprite(this->m_bgSprite, path)) {
+            if (effective)
+                setBackgroundTag(this->m_bgSprite, effective->key);
+            this->m_bgSprite->setColor(backgroundTintFor(this->m_targetLayer));
+        }
+        else {
+            restoreDefaultBackground(this->m_bgSprite);
+        }
+    }
+
+    this->updateCurrentPreview();
+    this->updateScopeUi();
+    this->rebuildList(true);
 }
 
 asp::fs::Path BackgroundPopup::fileForSender(cocos2d::CCObject* sender) {
@@ -2541,10 +2529,10 @@ asp::fs::Path BackgroundPopup::fileForSender(cocos2d::CCObject* sender) {
         return {};
 
     int index = node->getTag();
-    if (index < 0 || index >= static_cast<int>(m_visibleFiles.size()))
+    if (index < 0 || index >= static_cast<int>(this->m_visibleFiles.size()))
         return {};
 
-    return m_visibleFiles[index];
+    return this->m_visibleFiles[index];
 }
 
 void BackgroundPopup::onClose(cocos2d::CCObject* sender) {
@@ -2553,7 +2541,7 @@ void BackgroundPopup::onClose(cocos2d::CCObject* sender) {
 }
 
 void BackgroundPopup::onPreview(cocos2d::CCObject* sender) {
-    auto file = fileForSender(sender);
+    auto file = this->fileForSender(sender);
     if (file.empty())
         return;
 
@@ -2561,42 +2549,50 @@ void BackgroundPopup::onPreview(cocos2d::CCObject* sender) {
         popup->show();
 }
 
+// Applies one file to the scope selected in the picker.
+//
+// Extra Layers interfaces (menu, loading screen, mod browsers, ...) own no
+// background of their own: their choice is recorded first and the user is
+// offered to turn the interface's display on. Other interfaces apply the image
+// to their existing background sprite. A higher-priority scope (per-level,
+// daily, gauntlet map) also wins here: only the saved choice changes, the
+// visible wallpaper stays.
 void BackgroundPopup::applyFile(asp::fs::Path const& file) {
-    char const* extraSetting = m_loadingSettings
+    char const* extraSetting = this->m_loadingSettings
         ? "loading-layer"
-        : extraLayerSettingKey(m_targetLayer);
+        : extraLayerSettingKey(this->m_targetLayer);
     auto savedPath = pathToSaved(file);
 
     // The interface's Extra Layers option is off. Record the choice first (so
     // the apply buttons already reflect it), then offer to turn the display
     // on so it takes effect immediately.
     if (extraSetting && !Mod::get()->getSettingValue<bool>(extraSetting)) {
-        setSavedBackground(m_layerKey, savedPath);
+        setSavedBackground(this->m_layerKey, savedPath);
         (void)Mod::get()->saveData();
 
-        updateCurrentPreview();
-        updateScopeUi();
-        rebuildList(true);
+        this->updateCurrentPreview();
+        this->updateScopeUi();
+        this->rebuildList(true);
 
-        askEnableExtraLayer(file, extraSetting);
+        this->askEnableExtraLayer(file, extraSetting);
         return;
     }
 
     bool createdBackground = false;
-    if (!m_bgSprite && !m_loadingSettings) {
+    if (!this->m_bgSprite && !this->m_loadingSettings) {
         // The option is on but the node is missing (for example when the mod
         // hook did not run); create the same covering background here.
         if (extraSetting) {
-            m_bgSprite = findExtraLayerBackground(m_targetLayer);
-            if (!m_bgSprite) {
-                m_bgSprite = createExtraLayerBackground(m_targetLayer);
-                createdBackground = m_bgSprite != nullptr;
+            this->m_bgSprite = findExtraLayerBackground(this->m_targetLayer);
+            if (!this->m_bgSprite) {
+                this->m_bgSprite = createExtraLayerBackground(this->m_targetLayer);
+                createdBackground = this->m_bgSprite != nullptr;
             }
-            if (m_bgSprite)
-                setBackgroundTag(m_bgSprite, m_layerKey);
+            if (this->m_bgSprite)
+                setBackgroundTag(this->m_bgSprite, this->m_layerKey);
         }
 
-        if (!m_bgSprite) {
+        if (!this->m_bgSprite) {
             Notification::create("No background found on this screen", NotificationIcon::Error)->show();
             return;
         }
@@ -2604,32 +2600,32 @@ void BackgroundPopup::applyFile(asp::fs::Path const& file) {
 
     // A higher-priority scope already supplies the visible background: only
     // record this choice, leaving the current wallpaper and screen untouched.
-    if (!m_scopes.empty()) {
+    if (!this->m_scopes.empty()) {
         std::string effectiveSaved;
-        auto effective = effectiveScopeFor(m_scopes, m_layerKey, effectiveSaved);
+        auto effective = effectiveScopeFor(this->m_scopes, this->m_layerKey, effectiveSaved);
         if (effective) {
             size_t effectiveIndex = static_cast<size_t>(
-                effective - m_scopes.data()
+                effective - this->m_scopes.data()
             );
-            if (effectiveIndex > m_scopeIndex) {
-                setSavedBackground(m_layerKey, savedPath);
+            if (effectiveIndex > this->m_scopeIndex) {
+                setSavedBackground(this->m_layerKey, savedPath);
                 (void)Mod::get()->saveData();
 
                 // A background we just created must not sit there showing the
                 // default material; show the higher-priority image instead.
-                if (createdBackground && m_bgSprite) {
+                if (createdBackground && this->m_bgSprite) {
                     auto path = savedToPath(effectiveSaved);
                     if (!path.empty() && path.exists()
-                        && applyImageToSprite(m_bgSprite, path, false)) {
-                        setBackgroundTag(m_bgSprite, effective->key);
-                        m_bgSprite->setColor(backgroundTintFor(m_targetLayer));
-                        fadeInExtraLayerBackground(m_targetLayer, m_bgSprite);
+                        && applyImageToSprite(this->m_bgSprite, path, false)) {
+                        setBackgroundTag(this->m_bgSprite, effective->key);
+                        this->m_bgSprite->setColor(backgroundTintFor(this->m_targetLayer));
+                        fadeInExtraLayerBackground(this->m_targetLayer, this->m_bgSprite);
                     }
                 }
 
-                updateCurrentPreview();
-                updateScopeUi();
-                rebuildList(true);
+                this->updateCurrentPreview();
+                this->updateScopeUi();
+                this->rebuildList(true);
                 Notification::create(
                     "Current wallpaper is from a higher priority",
                     NotificationIcon::Info
@@ -2639,66 +2635,69 @@ void BackgroundPopup::applyFile(asp::fs::Path const& file) {
         }
     }
 
-    if (m_bgSprite) {
-        if (!applyImageToSprite(m_bgSprite, file, !createdBackground)) {
+    if (this->m_bgSprite) {
+        if (!applyImageToSprite(this->m_bgSprite, file, !createdBackground)) {
             Notification::create("Failed to load image", NotificationIcon::Error)->show();
             return;
         }
 
-        setBackgroundTag(m_bgSprite, m_layerKey);
+        setBackgroundTag(this->m_bgSprite, this->m_layerKey);
 
         // Keep the dark tint for daily/weekly/event and gauntlet levels.
-        m_bgSprite->setColor(backgroundTintFor(m_targetLayer));
+        this->m_bgSprite->setColor(backgroundTintFor(this->m_targetLayer));
 
         // A newly created covering background fades in its first image from
         // the interface's original background instead of flashing the default.
         if (createdBackground)
-            fadeInExtraLayerBackground(m_targetLayer, m_bgSprite);
+            fadeInExtraLayerBackground(this->m_targetLayer, this->m_bgSprite);
     }
 
-    setSavedBackground(m_layerKey, savedPath);
+    setSavedBackground(this->m_layerKey, savedPath);
     (void)Mod::get()->saveData();
 
-    updateCurrentPreview();
-    updateScopeUi();
-    rebuildList(true);
+    this->updateCurrentPreview();
+    this->updateScopeUi();
+    this->rebuildList(true);
     Notification::create("Background applied", NotificationIcon::Success)->show();
 }
 
 void BackgroundPopup::onApply(cocos2d::CCObject* sender) {
-    auto file = fileForSender(sender);
+    auto file = this->fileForSender(sender);
     if (file.empty())
         return;
 
     // Pressing the button on the currently applied image un-applies it and
     // restores the default background.
-    auto saved = getSavedBackground(m_layerKey);
+    auto saved = getSavedBackground(this->m_layerKey);
     if (!saved.empty()
         && canonicalSavedPath(saved) == canonicalSavedPath(pathToSaved(file))) {
-        clearBackground();
+        this->clearBackground();
         return;
     }
 
-    applyFile(file);
+    this->applyFile(file);
 }
 
+// Removes the custom background for the edited scope. On Extra Layers
+// interfaces with nothing left, the user chooses between showing the default
+// material and turning the interface's background display off entirely.
 void BackgroundPopup::clearBackground() {
     // Same priority guard as applying: a higher-priority scope keeps the
     // current wallpaper, so only the saved entry changes.
-    if (!m_scopes.empty()) {
+    if (!this->m_scopes.empty()) {
         std::string effectiveSaved;
-        auto effective = effectiveScopeFor(m_scopes, m_layerKey, effectiveSaved);
+        auto effective = effectiveScopeFor(this->m_scopes, this->m_layerKey, effectiveSaved);
         if (effective) {
             size_t effectiveIndex = static_cast<size_t>(
-                effective - m_scopes.data()
+                effective - this->m_scopes.data()
             );
-            if (effectiveIndex > m_scopeIndex) {
-                removeSavedBackground(m_layerKey);
+            if (effectiveIndex > this->m_scopeIndex) {
+                removeSavedBackground(this->m_layerKey);
                 (void)Mod::get()->saveData();
 
-                updateCurrentPreview();
-                updateScopeUi();
-                rebuildList(true);
+                this->updateCurrentPreview();
+                this->updateScopeUi();
+                this->rebuildList(true);
                 Notification::create(
                     "Current wallpaper is from a higher priority",
                     NotificationIcon::Info
@@ -2708,45 +2707,47 @@ void BackgroundPopup::clearBackground() {
         }
     }
 
-    removeSavedBackground(m_layerKey);
+    removeSavedBackground(this->m_layerKey);
     (void)Mod::get()->saveData();
 
     std::string effectiveSaved;
-    auto effective = effectiveScopeFor(m_scopes, m_layerKey, effectiveSaved);
+    auto effective = effectiveScopeFor(this->m_scopes, this->m_layerKey, effectiveSaved);
     auto path = savedToPath(effectiveSaved);
     bool hasEffective = !path.empty() && path.exists();
 
-    char const* extraSetting = m_loadingSettings
+    char const* extraSetting = this->m_loadingSettings
         ? "loading-layer"
-        : extraLayerSettingKey(m_targetLayer);
+        : extraLayerSettingKey(this->m_targetLayer);
 
     // The interface's background is supplied by an Extra Layers option and
     // nothing custom is left: ask whether to show the default material or to
     // turn the option off and remove the background this mod added.
     if (!hasEffective && extraSetting
         && Mod::get()->getSettingValue<bool>(extraSetting)) {
-        askDisableExtraLayer(extraSetting);
+        this->askDisableExtraLayer(extraSetting);
         return;
     }
 
     // Re-apply whatever now has the highest priority (or the default material).
-    if (m_bgSprite) {
-        if (hasEffective && applyImageToSprite(m_bgSprite, path)) {
+    if (this->m_bgSprite) {
+        if (hasEffective && applyImageToSprite(this->m_bgSprite, path)) {
             if (effective)
-                setBackgroundTag(m_bgSprite, effective->key);
-            m_bgSprite->setColor(backgroundTintFor(m_targetLayer));
+                setBackgroundTag(this->m_bgSprite, effective->key);
+            this->m_bgSprite->setColor(backgroundTintFor(this->m_targetLayer));
         }
         else {
-            restoreDefaultBackground(m_bgSprite);
+            restoreDefaultBackground(this->m_bgSprite);
         }
     }
 
-    updateCurrentPreview();
-    updateScopeUi();
-    rebuildList(true);
+    this->updateCurrentPreview();
+    this->updateScopeUi();
+    this->rebuildList(true);
     Notification::create("Background reset to default", NotificationIcon::Success)->show();
 }
 
+// Offered after applying on an Extra Layers interface whose display is off:
+// enable the display and show the just-saved image immediately.
 void BackgroundPopup::askEnableExtraLayer(
     asp::fs::Path const& file,
     char const* setting
@@ -2756,7 +2757,7 @@ void BackgroundPopup::askEnableExtraLayer(
         fmt::format(
             "This image is now saved for <cy>{}</c>, but its background "
             "display is turned off.\nEnable it and show the image now?",
-            m_layerDisplay
+            this->m_layerDisplay
         ),
         "Later", "Enable",
         420.f,
@@ -2766,7 +2767,7 @@ void BackgroundPopup::askEnableExtraLayer(
 
             Mod::get()->setSettingValue(setting, true);
 
-            if (m_loadingSettings) {
+            if (this->m_loadingSettings) {
                 // If a loading screen is present right now, give it the
                 // covering background immediately; otherwise the next one
                 // will use the new setting.
@@ -2776,30 +2777,30 @@ void BackgroundPopup::askEnableExtraLayer(
                         background = createExtraLayerBackground(loading);
 
                     if (background) {
-                        auto path = savedToPath(getSavedBackground(m_layerKey));
+                        auto path = savedToPath(getSavedBackground(this->m_layerKey));
                         if (!path.empty() && path.exists())
                             applyImageToSprite(background, path, false);
                         fadeInExtraLayerBackground(loading, background);
                     }
                 }
 
-                updateCurrentPreview();
-                updateScopeUi();
-                rebuildList(true);
+                this->updateCurrentPreview();
+                this->updateScopeUi();
+                this->rebuildList(true);
                 Notification::create(
                     "Background applied", NotificationIcon::Success
                 )->show();
                 return;
             }
 
-            if (!m_bgSprite)
-                m_bgSprite = createExtraLayerBackground(m_targetLayer);
+            if (!this->m_bgSprite)
+                this->m_bgSprite = createExtraLayerBackground(this->m_targetLayer);
 
-            if (m_bgSprite) {
+            if (this->m_bgSprite) {
                 // Respect a higher-priority scope, like the normal apply path.
                 std::string effectiveSaved;
                 auto effective = effectiveScopeFor(
-                    m_scopes, m_layerKey, effectiveSaved
+                    this->m_scopes, this->m_layerKey, effectiveSaved
                 );
                 auto path = savedToPath(effectiveSaved);
                 if (path.empty() || !path.exists())
@@ -2808,12 +2809,12 @@ void BackgroundPopup::askEnableExtraLayer(
                 bool ownImage = canonicalSavedPath(effectiveSaved)
                     == canonicalSavedPath(pathToSaved(file));
 
-                if (applyImageToSprite(m_bgSprite, path, false)) {
+                if (applyImageToSprite(this->m_bgSprite, path, false)) {
                     setBackgroundTag(
-                        m_bgSprite, effective ? effective->key : m_layerKey
+                        this->m_bgSprite, effective ? effective->key : this->m_layerKey
                     );
-                    m_bgSprite->setColor(backgroundTintFor(m_targetLayer));
-                    fadeInExtraLayerBackground(m_targetLayer, m_bgSprite);
+                    this->m_bgSprite->setColor(backgroundTintFor(this->m_targetLayer));
+                    fadeInExtraLayerBackground(this->m_targetLayer, this->m_bgSprite);
                 }
 
                 Notification::create(
@@ -2824,13 +2825,16 @@ void BackgroundPopup::askEnableExtraLayer(
                 )->show();
             }
 
-            updateCurrentPreview();
-            updateScopeUi();
-            rebuildList(true);
+            this->updateCurrentPreview();
+            this->updateScopeUi();
+            this->rebuildList(true);
         }
     );
 }
 
+// Offered after un-applying the last image of an Extra Layers interface:
+// "Default" keeps the display on and restores the game's material, "Disable"
+// turns the interface's background display off and removes our covering node.
 void BackgroundPopup::askDisableExtraLayer(char const* setting) {
     createQuickPopup(
         "Background Removed",
@@ -2838,21 +2842,21 @@ void BackgroundPopup::askDisableExtraLayer(char const* setting) {
             "No custom background is left for <cy>{}</c>.\n"
             "Show the default background, or disable the background display "
             "for this interface?",
-            m_layerDisplay
+            this->m_layerDisplay
         ),
         "Default", "Disable",
         440.f,
         [this, setting](FLAlertLayer*, bool disable) {
             if (!disable) {
                 // Keep the option enabled and fall back to the default image.
-                if (m_bgSprite) {
-                    restoreDefaultBackground(m_bgSprite);
-                    m_bgSprite->setColor(ccc3(255, 255, 255));
+                if (this->m_bgSprite) {
+                    restoreDefaultBackground(this->m_bgSprite);
+                    this->m_bgSprite->setColor(ccc3(255, 255, 255));
                 }
 
-                updateCurrentPreview();
-                updateScopeUi();
-                rebuildList(true);
+                this->updateCurrentPreview();
+                this->updateScopeUi();
+                this->rebuildList(true);
                 Notification::create(
                     "Background reset to default", NotificationIcon::Success
                 )->show();
@@ -2860,7 +2864,7 @@ void BackgroundPopup::askDisableExtraLayer(char const* setting) {
             }
 
             Mod::get()->setSettingValue(setting, false);
-            if (m_loadingSettings) {
+            if (this->m_loadingSettings) {
                 if (auto loading = findLoadingLayerInScene()) {
                     if (auto background = findExtraLayerBackground(loading))
                         fadeOutExtraLayerBackground(loading, background);
@@ -2869,14 +2873,14 @@ void BackgroundPopup::askDisableExtraLayer(char const* setting) {
                 }
             }
             else {
-                auto background = m_bgSprite;
-                m_bgSprite = nullptr;
-                fadeOutExtraLayerBackground(m_targetLayer, background);
+                auto background = this->m_bgSprite;
+                this->m_bgSprite = nullptr;
+                fadeOutExtraLayerBackground(this->m_targetLayer, background);
             }
 
-            updateCurrentPreview();
-            updateScopeUi();
-            rebuildList(true);
+            this->updateCurrentPreview();
+            this->updateScopeUi();
+            this->rebuildList(true);
             Notification::create(
                 "Background display disabled", NotificationIcon::Success
             )->show();
@@ -2884,16 +2888,18 @@ void BackgroundPopup::askDisableExtraLayer(char const* setting) {
     );
 }
 
+// Drops a file from the picker's in-memory scan result (after it was deleted
+// on disk) and refreshes the list without a full rescan.
 void BackgroundPopup::forgetFile(asp::fs::Path const& file) {
     auto original = file.string();
-    std::erase_if(m_files, [&](asp::fs::Path const& entry) {
+    std::erase_if(this->m_files, [&](asp::fs::Path const& entry) {
         return entry.string() == original;
     });
-    rebuildList();
+    this->rebuildList();
 }
 
 void BackgroundPopup::onDelete(cocos2d::CCObject* sender) {
-    auto file = fileForSender(sender);
+    auto file = this->fileForSender(sender);
     if (file.empty())
         return;
 
@@ -2902,41 +2908,43 @@ void BackgroundPopup::onDelete(cocos2d::CCObject* sender) {
         return;
     }
 
-    forgetFile(file);
+    this->forgetFile(file);
     Notification::create("File deleted", NotificationIcon::Success)->show();
 }
 
+// Re-decodes one image from disk (e.g. after the user edited the file) and
+// re-applies it if it is the one currently shown.
 void BackgroundPopup::refreshFile(asp::fs::Path const& file) {
     // Drop the cached texture so the file is decoded from disk again.
     CCTextureCache::sharedTextureCache()->removeTextureForKey(file.string().c_str());
 
-    auto saved = savedToPath(getSavedBackground(m_layerKey));
-    if (m_bgSprite && !saved.empty() && saved.string() == file.string()) {
-        applyImageToSprite(m_bgSprite, file);
-        updateCurrentPreview();
+    auto saved = savedToPath(getSavedBackground(this->m_layerKey));
+    if (this->m_bgSprite && !saved.empty() && saved.string() == file.string()) {
+        applyImageToSprite(this->m_bgSprite, file);
+        this->updateCurrentPreview();
     }
 
-    rebuildList();
+    this->rebuildList();
 }
 
 void BackgroundPopup::onRefresh(cocos2d::CCObject* sender) {
-    auto file = fileForSender(sender);
+    auto file = this->fileForSender(sender);
     if (file.empty())
         return;
 
-    refreshFile(file);
+    this->refreshFile(file);
     Notification::create("Image refreshed", NotificationIcon::Success)->show();
 }
 
 void BackgroundPopup::onFavorite(cocos2d::CCObject* sender) {
-    auto file = fileForSender(sender);
+    auto file = this->fileForSender(sender);
     if (file.empty())
         return;
 
     bool favorite = toggleFavorite(pathToSaved(file));
     (void)Mod::get()->saveData();
 
-    rebuildList();
+    this->rebuildList();
     Notification::create(
         favorite ? "Added to favorites" : "Removed from favorites",
         NotificationIcon::Info
@@ -2944,58 +2952,58 @@ void BackgroundPopup::onFavorite(cocos2d::CCObject* sender) {
 }
 
 void BackgroundPopup::onToggleFavorites(cocos2d::CCObject*) {
-    m_favoritesOnly = !m_favoritesOnly;
+    this->m_favoritesOnly = !this->m_favoritesOnly;
 
-    setToggleState(m_favoriteToggle, m_favoritesOnly);
+    setToggleState(this->m_favoriteToggle, this->m_favoritesOnly);
 
-    rebuildList();
+    this->rebuildList();
 }
 
 void BackgroundPopup::onCycleScope(cocos2d::CCObject*) {
-    if (m_scopes.empty())
+    if (this->m_scopes.empty())
         return;
 
-    m_scopeIndex = (m_scopeIndex + 1) % m_scopes.size();
-    m_layerKey = m_scopes[m_scopeIndex].key;
+    this->m_scopeIndex = (this->m_scopeIndex + 1) % this->m_scopes.size();
+    this->m_layerKey = this->m_scopes[this->m_scopeIndex].key;
 
-    updateScopeUi();
-    updateCurrentPreview();
-    rebuildList(true);
+    this->updateScopeUi();
+    this->updateCurrentPreview();
+    this->rebuildList(true);
 }
 
 void BackgroundPopup::onToggleFilter(cocos2d::CCObject*) {
     // With an empty input there is nothing to filter by, so the toggle should
     // never light up.
-    if (!m_filterEnabled && m_filterText.empty())
+    if (!this->m_filterEnabled && this->m_filterText.empty())
         return;
 
-    m_filterEnabled = !m_filterEnabled;
+    this->m_filterEnabled = !this->m_filterEnabled;
 
-    setToggleState(m_filterToggle, m_filterEnabled);
+    setToggleState(this->m_filterToggle, this->m_filterEnabled);
 
-    rebuildList();
+    this->rebuildList();
 }
 
 void BackgroundPopup::onFilterChanged(std::string const& text) {
-    bool wasEmpty = m_filterText.empty();
-    m_filterText = text;
-    bool isEmpty = m_filterText.empty();
+    bool wasEmpty = this->m_filterText.empty();
+    this->m_filterText = text;
+    bool isEmpty = this->m_filterText.empty();
 
     // Typing the first character switches the filter on; clearing the input
     // switches it back off so the list shows every image again.
     if (wasEmpty != isEmpty) {
-        m_filterEnabled = !isEmpty;
-        setToggleState(m_filterToggle, m_filterEnabled);
-        rebuildList();
+        this->m_filterEnabled = !isEmpty;
+        setToggleState(this->m_filterToggle, this->m_filterEnabled);
+        this->rebuildList();
         return;
     }
 
-    if (m_filterEnabled)
-        rebuildList();
+    if (this->m_filterEnabled)
+        this->rebuildList();
 }
 
 void BackgroundPopup::onRescan(cocos2d::CCObject*) {
-    rescan();
+    this->rescan();
 }
 
 // Toolbar folder button: opens the mod's config folder in the OS file manager
@@ -3009,24 +3017,337 @@ void BackgroundPopup::onOpenConfigFolder(cocos2d::CCObject*) {
 }
 
 void BackgroundPopup::rescan() {
-    if (m_scanning || !m_list)
+    if (this->m_scanning || !this->m_list)
         return;
 
-    m_list->m_contentLayer->removeAllChildren();
-    if (m_emptyLabel) {
-        m_emptyLabel->removeFromParent();
-        m_emptyLabel = nullptr;
+    this->m_list->m_contentLayer->removeAllChildren();
+    if (this->m_emptyLabel) {
+        this->m_emptyLabel->removeFromParent();
+        this->m_emptyLabel = nullptr;
     }
-    m_visibleFiles.clear();
+    this->m_visibleFiles.clear();
 
-    if (m_spinner)
-        m_spinner->removeFromParent();
+    if (this->m_spinner)
+        this->m_spinner->removeFromParent();
 
-    m_spinner = LoadingSpinner::create(40.f);
-    m_mainLayer->addChildAtPosition(
-        m_spinner, Anchor::Center, ccp(0.f, -44.f), ccp(0.5f, 0.5f)
+    this->m_spinner = LoadingSpinner::create(40.f);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_spinner, Anchor::Center, ccp(0.f, -44.f), ccp(0.5f, 0.5f)
     );
 
-    m_scanning = true;
-    startScan();
+    this->m_scanning = true;
+    this->startScan();
+}
+
+// ---------------------------------------------------------------------------
+// image replacement popup
+// ---------------------------------------------------------------------------
+// Opened from the preview window's top-right button. The previewed image is
+// the one that stays; this popup lists every other image the mod knows about
+// (display-names, including files that no longer exist) and moves every
+// interface that used the chosen image over to the previewed one. Replacing a
+// missing image also drops its now-unused display name and per-image settings,
+// which is how stale saved entries get cleaned up.
+
+BackgroundSwapPopup* BackgroundSwapPopup::create(
+    asp::fs::Path const& source,
+    BackgroundPopup* owner,
+    BackgroundPreviewPopup* preview
+) {
+    auto ret = new BackgroundSwapPopup();
+    if (ret && ret->init(source, owner, preview)) {
+        ret->autorelease();
+        return ret;
+    }
+    CC_SAFE_DELETE(ret);
+    return nullptr;
+}
+
+// Fills m_targets with every known image except the source itself, sorted by
+// display name. Missing files stay in the list on purpose: they are exactly the
+// entries a user may want to merge into an existing image.
+void BackgroundSwapPopup::collectTargets() {
+    this->m_targets.clear();
+    this->m_names = getDisplayNames();
+
+    // Older saves may point at images that never received a display name; keep
+    // them selectable so they can be cleaned up too.
+    for (auto const& [key, value] : getSavedBackgrounds()) {
+        if (value.empty())
+            continue;
+
+        auto canonical = canonicalSavedPath(value);
+        if (canonical.empty() || this->m_names.contains(canonical))
+            continue;
+
+        auto path = savedToPath(value);
+        auto fileName = path.filename()
+            ? std::string(path.filename()->string())
+            : canonical;
+        this->m_names[canonical] = displayFileName(fileName);
+    }
+
+    auto source = canonicalSavedPath(pathToSaved(this->m_source));
+    std::vector<std::pair<std::string, asp::fs::Path>> entries;
+    entries.reserve(this->m_names.size());
+
+    for (auto const& [saved, name] : this->m_names) {
+        if (saved.empty() || saved == source)
+            continue;
+        entries.emplace_back(lowerAscii(name), savedToPath(saved));
+    }
+
+    std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
+        if (a.first != b.first)
+            return a.first < b.first;
+        return a.second.string() < b.second.string();
+    });
+
+    for (auto& [name, path] : entries)
+        this->m_targets.push_back(std::move(path));
+}
+
+bool BackgroundSwapPopup::init(
+    asp::fs::Path const& source,
+    BackgroundPopup* owner,
+    BackgroundPreviewPopup* preview
+) {
+    if (!Popup::init(420.f, 280.f))
+        return false;
+
+    this->m_source = source;
+    this->m_owner = owner;
+    this->m_preview = preview;
+    this->setTitle("Replace Other Images");
+
+    this->collectTargets();
+
+    // Fill the popup below the title: 15 px bottom margin, 230 px tall.
+    this->m_list = ScrollLayer::create({380.f, 230.f});
+    this->m_list->m_contentLayer->setLayout(ScrollLayer::createDefaultListLayout(4.f));
+    this->m_list->setTouchEnabled(true);
+    this->m_mainLayer->addChildAtPosition(
+        this->m_list, Anchor::Center, ccp(-190.f, -125.f), ccp(0.f, 0.f)
+    );
+
+    auto scrollbar = Scrollbar::create(this->m_list);
+    this->m_mainLayer->addChildAtPosition(
+        scrollbar, Anchor::Center, ccp(197.f, -10.f), ccp(0.5f, 0.5f)
+    );
+
+    for (int i = 0; i < static_cast<int>(this->m_targets.size()); ++i)
+        this->m_list->m_contentLayer->addChild(this->createRow(this->m_targets[i], i));
+    this->m_list->m_contentLayer->updateLayout();
+
+    if (this->m_targets.empty()) {
+        auto empty = Label::create(
+            "No other images", "bigFont.fnt"
+        );
+        empty->setScale(0.45f);
+        empty->setColor(ccc3(180, 180, 180));
+        empty->setPosition(ccp(190.f, 115.f));
+        this->m_list->addChild(empty);
+    }
+
+    return true;
+}
+
+// One row: striped black backing, thumbnail, display name, relative path and
+// an apply button that immediately performs the replacement. Missing files get
+// a red "(missing)" marker, no thumbnail and still keep their apply button so
+// their stale entry can be merged away.
+cocos2d::CCNode* BackgroundSwapPopup::createRow(
+    asp::fs::Path const& file,
+    int index
+) {
+    constexpr float CELL_WIDTH = 380.f;
+    constexpr float CELL_HEIGHT = 30.f;
+
+    auto cell = CCNode::create();
+    cell->setContentSize({CELL_WIDTH, CELL_HEIGHT});
+    cell->setAnchorPoint(ccp(0.5f, 0.5f));
+
+    auto background = createCellBackground(CELL_WIDTH, CELL_HEIGHT, index);
+    if (typeinfo_cast<CCLayerColor*>(background)) {
+        // CCLayerColor ignores its anchor point; place its bottom-left corner
+        // at the cell origin like the picker does.
+        background->setAnchorPoint(ccp(0.f, 0.f));
+        background->setPosition(ccp(0.f, 0.f));
+        cell->addChild(background);
+    }
+    else {
+        cell->addChildAtPosition(
+            background, Anchor::Center, ccp(0.f, 0.f), ccp(0.5f, 0.5f)
+        );
+    }
+
+    auto savedPath = pathToSaved(file);
+    auto canonical = canonicalSavedPath(savedPath);
+    bool exists = file.exists();
+
+    // Thumbnail, decoded lazily so opening the popup stays fast. A missing
+    // file gets a plain question mark instead.
+    if (exists) {
+        auto thumb = LazySprite::create({32.f, 24.f}, true);
+        thumb->setAutoResize(false);
+
+        Ref<LazySprite> thumbRef = thumb;
+        auto thumbTarget = fitToScreenAspect(32.f, 24.f);
+        thumb->setLoadCallback([thumbRef, thumbTarget](Result<> result) {
+            if (result.isErr())
+                return;
+
+            auto size = thumbRef->getContentSize();
+            if (size.width <= 0.f || size.height <= 0.f)
+                return;
+
+            thumbRef->setScaleX(thumbTarget.width / size.width);
+            thumbRef->setScaleY(thumbTarget.height / size.height);
+        });
+        thumb->loadFromFile(file);
+        cell->addChildAtPosition(
+            thumb, Anchor::Center, ccp(-165.f, 0.f), ccp(0.5f, 0.5f)
+        );
+    }
+    else {
+        auto missingIcon = Label::create("?", "bigFont.fnt");
+        missingIcon->setScale(0.6f);
+        missingIcon->setColor(ccc3(160, 160, 160));
+        cell->addChildAtPosition(
+            missingIcon, Anchor::Center, ccp(-165.f, 0.f), ccp(0.5f, 0.5f)
+        );
+    }
+
+    std::string displayName;
+    if (auto it = this->m_names.find(canonical); it != this->m_names.end())
+        displayName = it->second;
+    if (displayName.empty()) {
+        auto fileName = file.filename()
+            ? std::string(file.filename()->string())
+            : file.string();
+        displayName = displayFileName(fileName);
+    }
+
+    auto nameText = displayName;
+    if (!exists)
+        nameText += " (missing)";
+
+    auto nameLabel = Label::create(nameText, "bigFont.fnt");
+    nameLabel->setAnchorPoint(ccp(0.f, 0.5f));
+    nameLabel->setLimitLabelWidth(250.f, 0.32f, 0.12f);
+    if (!exists)
+        nameLabel->setColor(ccc3(255, 130, 130));
+    cell->addChildAtPosition(
+        nameLabel, Anchor::Center, ccp(-140.f, 5.5f), ccp(0.f, 0.5f)
+    );
+
+    auto pathLabel = Label::create(
+        displayPathWithoutRoot(savedPath), "goldFont.fnt"
+    );
+    pathLabel->setAnchorPoint(ccp(0.f, 0.5f));
+    pathLabel->setLimitLabelWidth(250.f, 0.32f, 0.1f);
+    cell->addChildAtPosition(
+        pathLabel, Anchor::Center, ccp(-140.f, -5.5f), ccp(0.f, 0.5f)
+    );
+
+    if (auto applySprite = CCSprite::createWithSpriteFrameName(
+            "GJ_selectSongBtn_001.png")) {
+        applySprite->setScale(0.6f);
+
+        auto item = CCMenuItemSpriteExtra::create(
+            applySprite, this, menu_selector(BackgroundSwapPopup::onReplace)
+        );
+        item->setTag(index);
+        item->setPosition(ccp(365.f, CELL_HEIGHT / 2.f));
+
+        auto menu = CCMenu::create();
+        menu->setContentSize({CELL_WIDTH, CELL_HEIGHT});
+        menu->setAnchorPoint(ccp(0.f, 0.f));
+        menu->setPosition(ccp(0.f, 0.f));
+        menu->addChild(item);
+        cell->addChild(menu);
+    }
+
+    return cell;
+}
+
+// Applies one row: every saved interface background that used the chosen image
+// is pointed at the previewed image instead. A missing chosen image is dropped
+// from display-names/placements/favorites once nothing references it, so dead
+// entries do not accumulate.
+void BackgroundSwapPopup::onReplace(cocos2d::CCObject* sender) {
+    auto node = typeinfo_cast<cocos2d::CCNode*>(sender);
+    if (!node)
+        return;
+
+    int index = node->getTag();
+    if (index < 0 || index >= static_cast<int>(this->m_targets.size()))
+        return;
+
+    if (!this->m_source.exists()) {
+        Notification::create(
+            "The current image no longer exists", NotificationIcon::Error
+        )->show();
+        return;
+    }
+
+    auto target = this->m_targets[index];
+    auto fromSaved = pathToSaved(target);
+    auto toSaved = pathToSaved(this->m_source);
+    if (canonicalSavedPath(fromSaved) == canonicalSavedPath(toSaved))
+        return;
+
+    // Remember whether the picker's own screen used the chosen image, so it
+    // can switch to the previewed one live instead of waiting for a reload.
+    std::string before = this->m_owner ? this->m_owner->effectiveSavedPath() : "";
+    bool affectsOwner = !before.empty()
+        && canonicalSavedPath(before) == canonicalSavedPath(fromSaved);
+
+    int changed = replaceSavedBackgroundUsage(fromSaved, toSaved);
+
+    // A missing image that backs no interface anymore is dead data: drop its
+    // display name, placement and favorite so the picker forgets it.
+    if (!target.exists() && countSavedBackgroundUsage(fromSaved) == 0) {
+        setDisplayName(fromSaved, "");
+        setFavorite(fromSaved, false);
+
+        auto placements = getImagePlacements();
+        if (placements.erase(canonicalSavedPath(fromSaved)) > 0)
+            Mod::get()->setSavedValue("image-placements", placements);
+    }
+
+    (void)Mod::get()->saveData();
+
+    if (this->m_owner && affectsOwner)
+        this->m_owner->reapplyEffectiveBackground();
+
+    // The previewed image may now be applied somewhere new, so refresh the
+    // preview window's apply icon too.
+    if (this->m_preview)
+        this->m_preview->updateApplyIcon();
+
+    auto targetName = getDisplayName(fromSaved);
+    if (targetName.empty() && target.filename())
+        targetName = displayFileName(std::string(target.filename()->string()));
+
+    auto sourceName = getDisplayName(toSaved);
+    if (sourceName.empty() && this->m_source.filename())
+        sourceName = displayFileName(std::string(this->m_source.filename()->string()));
+
+    if (changed > 0) {
+        Notification::create(
+            fmt::format(
+                "Replaced {} interface(s) with \"{}\"", changed, sourceName
+            ),
+            NotificationIcon::Success
+        )->show();
+    }
+    else {
+        Notification::create(
+            fmt::format("\"{}\" is no longer used", targetName),
+            NotificationIcon::Info
+        )->show();
+    }
+
+    this->onClose(nullptr);
 }

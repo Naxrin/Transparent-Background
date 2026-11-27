@@ -1,6 +1,18 @@
 #include "head.hpp"
 
+#include <Geode/cocos/extensions/GUI/CCControlExtension/CCScale9Sprite.h>
+
 using namespace geode::prelude;
+using cocos2d::extension::CCScale9Sprite;
+
+// ---------------------------------------------------------------------------
+// game hooks
+// ---------------------------------------------------------------------------
+// This file wires the mod into the game: one hook per interface background,
+// clone/deletion bookkeeping, The Safe's tint and the picker keybind.
+// Hooks for interfaces provided by other mods live in external.cpp, shared
+// helpers in head.hpp and the picker UI in ui.cpp.
+// ---------------------------------------------------------------------------
 
 // One-shot hand-off from a clone action to the editor layer it opens, used to
 // copy the source level/list background onto the clone.
@@ -11,6 +23,9 @@ struct PendingCloneBackground {
 static PendingCloneBackground g_pendingLevelClone;
 static PendingCloneBackground g_pendingListClone;
 
+// Replaces a game frame (CCScale9Sprite) with a black NineSlice of the same
+// position, size, z-order, ID and tag. The caller has to add the returned
+// slice to the same parent the old frame belonged to.
 NineSlice* replaceNode(CCScale9Sprite* target, const char* sprite, GLubyte alpha) {
 	auto pos = target->getPosition();
 	auto size = target->getContentSize();
@@ -33,6 +48,63 @@ NineSlice* replaceNode(CCScale9Sprite* target, const char* sprite, GLubyte alpha
 
 }
 
+// Opacity of the blacked-out text frames (level name, description, list
+// title). Before the user has answered the first edit-layer prompt, 144 is the
+// preview value shown in that dialog.
+static GLubyte frameOpacity() {
+	return Mod::get()->getSavedValue<bool>("replace-notify", false)
+		? static_cast<GLubyte>(
+			Mod::get()->getSettingValue<int64_t>("frame-opacity")
+		)
+		: 144;
+}
+
+// Whether frames are swapped for black NineSlices instead of only being
+// recoloured. This mirrors the original editor behaviour: on the first run the
+// frames are replaced, afterwards the user's Replace Frames setting decides.
+static bool shouldReplaceFrames() {
+	return Mod::get()->getSettingValue<bool>("replace-frames")
+		|| !Mod::get()->getSavedValue<bool>("replace-notify", false);
+}
+
+// Applies the mod's black semi-transparent look to one text frame. Either the
+// frame is swapped for a NineSlice (safer visuals against texture packs) or it
+// is only recoloured and made translucent.
+static void restyleFrameNode(
+	cocos2d::extension::CCScale9Sprite* frame,
+	cocos2d::CCNode* parent
+) {
+	if (!frame || !parent)
+		return;
+
+	GLubyte alpha = frameOpacity();
+	if (shouldReplaceFrames()) {
+		parent->addChild(replaceNode(frame, "square02b_001.png", alpha));
+	}
+	else {
+		frame->setOpacity(alpha);
+		frame->setColor(ccc3(0, 0, 0));
+	}
+}
+
+// Looks a frame up by its node ID and restyles it.
+static void restyleFrame(cocos2d::CCNode* parent, char const* id) {
+	if (!parent)
+		return;
+
+	restyleFrameNode(
+		typeinfo_cast<CCScale9Sprite*>(parent->getChildByID(id)),
+		parent
+	);
+}
+
+// ---------------------------------------------------------------------------
+// main menu
+// ---------------------------------------------------------------------------
+// The main menu has no static background sprite: its animated background
+// lives in MenuGameLayer. When the Extra Layers "Main Menu" option is on, add
+// our own covering sprite at z = -19 and keep the animated layer alive below
+// it (see coverMenuGameLayer in head.hpp).
 #include <Geode/modify/MenuLayer.hpp>
 class $modify(MenuLayer) {
     bool init() {
@@ -52,6 +124,10 @@ class $modify(MenuLayer) {
     }
 };
 
+// Safety net for the main menu: MenuGameLayer may be created after
+// MenuLayer::init returns, in which case the hook above saw a null pointer and
+// did not cover it. Once it is in the tree, push it below the wallpaper and
+// disable its touch input as long as our background exists.
 #include <Geode/modify/MenuGameLayer.hpp>
 class $modify(MenuGameLayer) {
     void update(float dt) {
@@ -79,6 +155,11 @@ class $modify(MenuGameLayer) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Extra Layers: pages whose background is optional in mod settings
+// ---------------------------------------------------------------------------
+// Loading screen: hide the game's gradient texture and add a covering sprite
+// of our own. The saved key is the interface name ("LoadingLayer").
 #include <Geode/modify/LoadingLayer.hpp>
 class $modify(LoadingLayer) {
     bool init(bool p) {
@@ -97,6 +178,8 @@ class $modify(LoadingLayer) {
     }
 };
 
+// Official levels browser: same covering-background pattern as the loading
+// screen; the original "background" sprite is hidden, not edited.
 #include <Geode/modify/LevelSelectLayer.hpp>
 class $modify(LevelSelectLayer) {
     bool init(int p) {
@@ -115,6 +198,11 @@ class $modify(LevelSelectLayer) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// pages that already own a background sprite
+// ---------------------------------------------------------------------------
+// These hooks keep the game's own sprite and only replace its texture (with a
+// fade), using the interface name as the saved key.
 #include <Geode/modify/CreatorLayer.hpp>
 class $modify(CreatorLayer) {
     bool init() {
@@ -164,26 +252,10 @@ class $modify(EditLevelLayer) {
 			}
 		}
 
-		// frame
-		GLubyte alpha = Mod::get()->getSavedValue<bool>("replace-notify", false) ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
-
-		if (Mod::get()->getSettingValue<bool>("replace-frames") || !Mod::get()->getSavedValue<bool>("replace-notify", false)) {
-			if (auto n = this->getChildByID("level-name-background"))
-				this->addChild(replaceNode(static_cast<CCScale9Sprite*>(n), "square02b_001.png", alpha));
-
-			if (auto n = this->getChildByID("description-background"))
-				this->addChild(replaceNode(static_cast<CCScale9Sprite*>(n), "square02b_001.png", alpha));			
-		} else {
-			if (auto n = this->getChildByID("level-name-background")) {
-				static_cast<CCScale9Sprite*>(n)->setOpacity(alpha);
-				static_cast<CCScale9Sprite*>(n)->setColor(ccc3(0, 0, 0));
-			}
-
-			if (auto n = this->getChildByID("description-background")) {
-				static_cast<CCScale9Sprite*>(n)->setOpacity(alpha);
-				static_cast<CCScale9Sprite*>(n)->setColor(ccc3(0, 0, 0));
-			}			
-		}
+		// The level name and description boxes use the shared black
+		// semi-transparent frame style (see restyleFrame).
+		restyleFrame(this, "level-name-background");
+		restyleFrame(this, "description-background");
 
 		if (!Mod::get()->getSettingValue<bool>("BG")) return true;
 		if (auto node = this->getChildByID("background"))
@@ -335,6 +407,12 @@ class $modify(SafeLevelBrowserLayer, LevelBrowserLayer) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// level pages
+// ---------------------------------------------------------------------------
+// Level info page: the most specific saved key wins, in this order:
+// Level ("le-<id>") > Daily/Weekly/Event/Gauntlet category > Layer. Daily /
+// weekly / event and gauntlet levels also get the optional dark tint.
 #include <Geode/modify/LevelInfoLayer.hpp>
 class $modify(LevelInfoLayer) {
     bool init(GJGameLevel* level, bool p1) {
@@ -376,14 +454,16 @@ class $modify(LevelInfoLayer) {
 		return true;
     }
 
+    // Optional loading-circle/plate colours: the play button's sprite has the
+    // plate as its first three children and the circle as the progress timer.
     void onPlay(cocos2d::CCObject* sender) {
         LevelInfoLayer::onPlay(sender);
 		if (!Mod::get()->getSettingValue<bool>("Circles")) return;
 
-		if (m_playSprite->getChildrenCount() >= 3) {
-			auto sp0 = static_cast<CCSprite *>(m_playSprite->getChildren()->objectAtIndex(0));
-			auto sp1 = static_cast<CCSprite *>(m_playSprite->getChildren()->objectAtIndex(1));
-			auto sp2 = static_cast<CCSprite *>(m_playSprite->getChildren()->objectAtIndex(2));
+		if (this->m_playSprite->getChildrenCount() >= 3) {
+			auto sp0 = static_cast<CCSprite *>(this->m_playSprite->getChildren()->objectAtIndex(0));
+			auto sp1 = static_cast<CCSprite *>(this->m_playSprite->getChildren()->objectAtIndex(1));
+			auto sp2 = static_cast<CCSprite *>(this->m_playSprite->getChildren()->objectAtIndex(2));
 			
 			ccColor3B black = Mod::get()->getSettingValue<ccColor3B>("plate");
 			ccColor3B white = Mod::get()->getSettingValue<ccColor3B>("circle");
@@ -391,11 +471,14 @@ class $modify(LevelInfoLayer) {
 			sp0->setColor(black);
 			sp1->setColor(black);
 			sp2->setColor(black);
-			m_progressTimer->setColor(white);
+			this->m_progressTimer->setColor(white);
 		}
     }
 };
 
+// Search page: the five search/filter boxes use the same black frame style as
+// the editor (see restyleFrameNode); the background itself is replaced in
+// place. The image used for that is the "LevelSearchLayer" layer background.
 #include <Geode/modify/LevelSearchLayer.hpp>
 class $modify(LevelSearchLayer) {
     bool init(int p) {
@@ -475,6 +558,8 @@ class $modify(LevelSearchLayer) {
 	}
 };
 
+// Leaderboards page: replace its own background sprite in place, keyed by the
+// interface class name.
 #include <Geode/modify/LeaderboardsLayer.hpp>
 class $modify(LeaderboardsLayer) {
     bool init(LeaderboardType type, LeaderboardStat stat) {
@@ -490,6 +575,13 @@ class $modify(LeaderboardsLayer) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// level lists
+// ---------------------------------------------------------------------------
+// List page: editable (editor) lists are keyed by "li-<editor id>", online
+// lists by "li-<list id>"; the legacy folder layout still uses the list name
+// or the raw ID. Only the create-list entry (editable title) also styles the
+// list-name frame.
 #include <Geode/modify/LevelListLayer.hpp>
 class $modify(LevelListLayer) {
     bool init(GJLevelList* list) {
@@ -510,6 +602,21 @@ class $modify(LevelListLayer) {
 					(void)Mod::get()->saveData();
 				}
 			}
+		}
+
+		// Only editor-side lists (the create/edit entry, where the list name
+		// can be changed) have a "title-background" frame. Online/saved lists
+		// use a different layout and keep their frame untouched.
+		if (list && list->m_listType == GJLevelType::Editor) {
+			auto frame = typeinfo_cast<CCScale9Sprite*>(
+				this->getChildByID("title-background")
+			);
+			if (!frame) {
+				// Fallback for builds where the node ID is missing: the frame
+				// is the third direct child of the layer.
+				frame = typeinfo_cast<CCScale9Sprite*>(this->getChildByIndex(2));
+			}
+			restyleFrameNode(frame, this);
 		}
 
 		if (!Mod::get()->getSettingValue<bool>("BG")) return true;
@@ -537,8 +644,8 @@ class $modify(LevelListLayer) {
 
 	void cloneList() {
 		g_pendingListClone = {};
-		if (Mod::get()->getSettingValue<bool>("copy-background-on-clone") && m_levelList) {
-			auto sourceKey = listBackgroundKey(m_levelList);
+		if (Mod::get()->getSettingValue<bool>("copy-background-on-clone") && this->m_levelList) {
+			auto sourceKey = listBackgroundKey(this->m_levelList);
 			if (!sourceKey.empty() && !getSavedBackground(sourceKey).empty())
 				g_pendingListClone.sourceKey = sourceKey;
 		}
@@ -546,6 +653,10 @@ class $modify(LevelListLayer) {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// gauntlets
+// ---------------------------------------------------------------------------
+// Gauntlet picker: a normal in-place background replacement.
 #include <Geode/modify/GauntletSelectLayer.hpp>
 class $modify(GauntletSelectLayer) {
     bool init(int p) {
@@ -612,6 +723,12 @@ class $modify(GJGameLevel) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// saved-data cleanup
+// ---------------------------------------------------------------------------
+// Deleting a level or a list forgets its dedicated background entry instead
+// of leaving an empty string behind. Keys are computed before the game frees
+// the object.
 #include <Geode/modify/GameLevelManager.hpp>
 class $modify(GameLevelManager) {
     void deleteLevel(GJGameLevel* level) {
@@ -650,6 +767,8 @@ class $modify(GameLevelManager) {
     }
 };
 
+// The background picker shortcut. It is muted in the play layer, in the
+// editor, on the loading screen and while a picker is already open.
 $execute {
 	listenForKeybindSettingPresses("menu", [](Keybind const& keybind, bool down, bool repeat, double dt) {
 		// mute the event in play layer and level editor layer or in case the menu is already here

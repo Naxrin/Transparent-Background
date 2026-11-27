@@ -1,12 +1,12 @@
 {
-	"geode": "6.0.0-alpha.1",
+	"geode": "6.0.0",
 	"gd": {
 		"win":"2.2091",
 		"android":"2.2091",
 		"mac":"2.2091",
 		"ios":"2.2091"
 	},
-	"version": "v5.8.0-beta.1",
+	"version": "v5.8.0",
 	"id": "naxrin.transparent",
 	"name": "Wallpaper Wizard",
 	"developer": "Naxrin",
@@ -18,8 +18,12 @@
 	"early-load": true,
 	"dependencies": {
 		"geode.node-ids": {
-			"version": "v1.23.3",
+			"version": "v1.24.0",
 			"required": true
+		},
+		"alphalaneous.alphas_geode_utils": {
+            "version": "v1.3.0-beta.2",
+            "required": true
 		}
 	},
 	"settings": {

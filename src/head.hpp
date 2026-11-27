@@ -2,119 +2,60 @@
 #include <Geode/Geode.hpp>
 #include <Geode/loader/Dispatch.hpp>
 
-#include <algorithm>
-#include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
 
-inline asp::fs::Path const& configDir() {
-    static asp::fs::Path const dir = Mod::get()->getConfigDir();
-    return dir;
-}
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+// This header holds the declarations the other translation units share:
+//  - saved.json access (paths, background keys, display names, favorites,
+//    per-image placement)
+//  - applying an image to a background sprite with the fade transition
+//  - the main menu's animated background cover/reveal helpers
+//  - declarations for the picker windows implemented in ui.cpp
+// The implementations live in helpers.cpp and the picker windows in ui.cpp.
+// ---------------------------------------------------------------------------
 
-inline bool already_has_menu = false; // the menu is launched
+// ---------------------------------------------------------------------------
+// process-wide state
+// ---------------------------------------------------------------------------
 
-static std::string layerName;
-static std::string levelName;
-static std::string listName;
-static std::string timelyName; // one of : daily weekly event gauntlet
-static std::string gauntletName; // gauntlet map
+asp::fs::Path const& configDir();
 
-static const std::vector<std::string> gauntletIndex = {
-    "Fire", "Ice", "Poison", "Shadow", "Lava", "Bonus", "Chaos", "Demon", "Time",
-    "Crystal", "Magic", "Spike", "Monster", "Doom", "Death", "Forest", "Rune", "Force",
-    "Spooky", "Dragon", "Water", "Haunted", "Acid", "Witch", "Power", "Potion", "Snake",
-    "Toxic", "Halloween", "Treasure", "Ghost", "Spider", "Gem", "Inferno", "Portal", "Strange",
-    "Fantasy", "Christmas", "Surprise", "Mystery", "Cursed", "Cyborg", "Castle", "Grave", "Temple",
-    "World", "Galaxy", "Universe", "Discord", "Split", "NCS I", "NCS II", "Space", "Cosmos",
-    "Random", "Chance", "Future", "Utopia", "Cinema", "Love", "Duality", "Paradox" // addition
-};
+// Whether the picker is currently open.
+extern bool already_has_menu;
+
+// Names of the gauntlet maps, indexed by GauntletType - 1.
+extern std::vector<std::string> const gauntletIndex;
 
 // ---------------------------------------------------------------------------
 // saved.json helpers
 // ---------------------------------------------------------------------------
 
-inline std::string normalizePathString(std::string path) {
-    std::replace(path.begin(), path.end(), '\\', '/');
-    return path;
-}
+std::string normalizePathString(std::string path);
 
-// Paths are stored relative to the config folder without a root marker,
-// e.g. "layers/MenuLayer-uhd.png". Older saves used "~/" or "config/" and are
-// still accepted by savedToPath.
-inline std::string pathToSaved(asp::fs::Path const& path) {
-    if (path.empty())
-        return "";
+// Stored relative to the config folder without a root marker.
+std::string pathToSaved(asp::fs::Path const& path);
 
-    if (auto rel = path.lexicallyRelative(configDir()); rel && !rel->empty()) {
-        auto relString = normalizePathString(rel->string());
-        if (!relString.starts_with(".."))
-            return relString;
-    }
+std::string canonicalSavedPath(std::string const& saved);
+asp::fs::Path savedToPath(std::string const& saved);
+std::string pathForDisplay(std::string const& saved);
+std::string displayPathWithoutRoot(std::string const& saved);
 
-    return normalizePathString(path.string());
-}
-
-inline std::string canonicalSavedPath(std::string const& saved) {
-    auto normalized = normalizePathString(saved);
-    if (normalized.starts_with("config/"))
-        return normalized.substr(7);
-    if (normalized.starts_with("~/"))
-        return normalized.substr(2);
-    return normalized;
-}
-
-inline asp::fs::Path savedToPath(std::string const& saved) {
-    if (saved.empty())
-        return {};
-
-    auto normalized = normalizePathString(saved);
-    if (normalized.starts_with("config/"))
-        return configDir() / normalized.substr(7);
-    if (normalized.starts_with("~/"))
-        return configDir() / normalized.substr(2);
-
-    asp::fs::Path path{normalized};
-    if (path.isRelative())
-        return configDir() / normalized;
-    return path;
-}
-
-inline std::string pathForDisplay(std::string const& saved) {
-    return canonicalSavedPath(saved);
-}
-
-// Kept for call sites that predate the switch to plain relative paths; the
-// canonical form no longer has a root marker.
-inline std::string displayPathWithoutRoot(std::string const& saved) {
-    return pathForDisplay(saved);
-}
-
-// Background names are limited to 30 characters; keep the beginning and cut
-// the tail.
-inline std::string truncateName(std::string name, size_t maxLength = 30) {
-    if (name.size() > maxLength)
-        name.resize(maxLength);
-    return name;
-}
+// Background names are limited to `maxLength` characters; the beginning is
+// kept and the tail is cut.
+std::string truncateName(std::string name, size_t maxLength = 30);
 
 // Texture names are shown without their .png suffix in the picker.
-inline std::string displayFileName(std::string const& fileName) {
-    if (fileName.size() > 4) {
-        auto tail = fileName.substr(fileName.size() - 4);
-        std::transform(tail.begin(), tail.end(), tail.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (tail == ".png")
-            return truncateName(fileName.substr(0, fileName.size() - 4));
-    }
-    return truncateName(fileName);
-}
+std::string displayFileName(std::string const& fileName);
 
 // ---------------------------------------------------------------------------
 // dedicated background keys for levels / lists / gauntlet maps
@@ -128,254 +69,88 @@ inline std::string displayFileName(std::string const& fileName) {
 //
 // `autoAssign` asks the API to create an ID for a level/list that does not have
 // one yet; pass false when only looking up existing data (e.g. during deletion).
-inline int getEditorLevelID(GJGameLevel* level, bool autoAssign) {
-    if (!level)
-        return 0;
-
-    static auto api = geode::geode_internal::callEventExportListener<
-        int (*)(GJGameLevel*, bool)
-    >("cvolton.level-id-api/getID-level-autoAssign");
-    if (!api)
-        return 0;
-    return api(level, autoAssign);
-}
-
-inline int getEditorListID(GJLevelList* list, bool autoAssign) {
-    if (!list)
-        return 0;
-
-    static auto api = geode::geode_internal::callEventExportListener<
-        int (*)(GJLevelList*, bool)
-    >("cvolton.level-id-api/getID-list-autoAssign");
-    if (!api)
-        return 0;
-    return api(list, autoAssign);
-}
+int getEditorLevelID(GJGameLevel* level, bool autoAssign);
+int getEditorListID(GJLevelList* list, bool autoAssign);
 
 // An editor level is either flagged editable or registered in LocalLevelManager.
 // Online / saved levels are not in that manager, so they keep using their
 // online level ID instead of an editor ID.
-inline bool isEditorLevel(GJGameLevel* level) {
-    if (!level)
-        return false;
-    if (level->m_isEditable)
-        return true;
-
-    auto manager = LocalLevelManager::sharedState();
-    if (!manager || !manager->m_localLevels)
-        return false;
-
-    for (auto entry : CCArrayExt<GJGameLevel*>(manager->m_localLevels)) {
-        if (entry == level)
-            return true;
-    }
-    return false;
-}
+bool isEditorLevel(GJGameLevel* level);
 
 // Saved background key of a level:
 //   online / saved level -> "le-<onlineID>"
 //   editor level         -> "le-<editorID>" (or "le-n:<name>" without the API)
 // The prefix keeps level, list and gauntlet keys apart in the flat saved map.
-inline std::string levelBackgroundKey(GJGameLevel* level, bool autoAssign = true) {
-    if (!level)
-        return "";
-
-    if (isEditorLevel(level)) {
-        int id = getEditorLevelID(level, autoAssign);
-        if (id != 0)
-            return "le-" + numToString(id);
-        if (!level->m_levelName.empty())
-            return "le-n:" + level->m_levelName;
-        return "";
-    }
-
-    auto id = level->m_levelID.value();
-    return id > 0 ? "le-" + numToString(id) : "";
-}
+std::string levelBackgroundKey(GJGameLevel* level, bool autoAssign = true);
 
 // Saved background key of a list: "li-<listID>" for online lists and
 // "li-<editorID>" for editable lists. Same fallback rules as levels.
-inline std::string listBackgroundKey(GJLevelList* list, bool autoAssign = true) {
-    if (!list)
-        return "";
-
-    if (list->m_isEditable) {
-        int id = getEditorListID(list, autoAssign);
-        if (id != 0)
-            return "li-" + numToString(id);
-        if (!list->m_listName.empty())
-            return "li-n:" + list->m_listName;
-        return "";
-    }
-
-    return list->m_listID != 0 ? "li-" + numToString(list->m_listID) : "";
-}
+std::string listBackgroundKey(GJLevelList* list, bool autoAssign = true);
 
 // Gauntlet map keys are stored as "g-<lowercase map name>", e.g. "g-fire".
-inline std::string gauntletBackgroundKey(std::string mapName) {
-    std::transform(mapName.begin(), mapName.end(), mapName.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return "g-" + mapName;
-}
+std::string gauntletBackgroundKey(std::string mapName);
 
-inline std::map<std::string, std::string> getSavedBackgrounds() {
-    return Mod::get()->getSavedValue<std::map<std::string, std::string>>("backgrounds");
-}
+// The "backgrounds" map is the heart of saved.json: it maps an interface key
+// to the relative path of the image that interface should show. Keys are
+// layer names ("LevelInfoLayer"), category names ("daily", "gauntlet"),
+// per-level/list IDs ("le-123", "li-45") or gauntlet map keys ("g-fire").
+std::map<std::string, std::string> getSavedBackgrounds();
 
-inline std::string getSavedBackground(std::string_view key) {
-    auto backgrounds = getSavedBackgrounds();
-    if (auto it = backgrounds.find(std::string(key)); it != backgrounds.end())
-        return it->second;
-    return "";
-}
+// Saved image for one key; an empty string means "default background".
+std::string getSavedBackground(std::string_view key);
 
-inline void setSavedBackground(std::string_view key, std::string const& path) {
-    auto backgrounds = getSavedBackgrounds();
-    backgrounds[std::string(key)] = path;
-    Mod::get()->setSavedValue("backgrounds", backgrounds);
-}
+// Records the image for one key. Callers still have to saveData().
+void setSavedBackground(std::string_view key, std::string const& path);
 
 // Erases the entry entirely instead of leaving an empty value behind.
-inline void removeSavedBackground(std::string_view key) {
-    auto backgrounds = getSavedBackgrounds();
-    if (backgrounds.erase(std::string(key)) > 0)
-        Mod::get()->setSavedValue("backgrounds", backgrounds);
-}
+void removeSavedBackground(std::string_view key);
+
+// How many interfaces currently use `savedPath` as their background. Used by
+// the replacement popup to decide whether a missing image's entry is now
+// unused and can be removed.
+int countSavedBackgroundUsage(std::string const& savedPath);
+
+// Hands every saved background that points at `fromSaved` over to `toSaved`.
+// Returns the number of interface entries that were rewritten; the caller is
+// responsible for saveData() so a batch of changes lands in one write.
+int replaceSavedBackgroundUsage(
+    std::string const& fromSaved,
+    std::string const& toSaved
+);
 
 // User-assigned display names. The mapping is stored in saved.json only; the
 // file on disk is never renamed. Keys are canonicalized so older saves that
 // still contain a "~/" prefix keep resolving.
-inline std::map<std::string, std::string> getDisplayNames() {
-    auto stored = Mod::get()->getSavedValue<std::map<std::string, std::string>>(
-        "display-names"
-    );
-    std::map<std::string, std::string> names;
-    for (auto const& [key, value] : stored)
-        names[canonicalSavedPath(key)] = value;
-    return names;
-}
-
-inline std::string getDisplayName(std::string const& savedPath) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto names = getDisplayNames();
-    if (auto it = names.find(canonical); it != names.end())
-        return truncateName(it->second);
-    return "";
-}
-
-inline void setDisplayName(std::string const& savedPath, std::string const& name) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto names = getDisplayNames();
-    if (name.empty())
-        names.erase(canonical);
-    else
-        names[canonical] = truncateName(name);
-    Mod::get()->setSavedValue("display-names", names);
-}
+std::map<std::string, std::string> getDisplayNames();
+std::string getDisplayName(std::string const& savedPath);
+void setDisplayName(std::string const& savedPath, std::string const& name);
 
 // Favorites are canonicalized on read for the same backwards-compatibility
 // reason as display names.
-inline std::vector<std::string> getFavorites() {
-    auto list = Mod::get()->getSavedValue<std::vector<std::string>>("favorites");
-    for (auto& entry : list)
-        entry = canonicalSavedPath(entry);
-    return list;
-}
+std::vector<std::string> getFavorites();
 
-inline bool isFavorite(std::string const& savedPath) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto list = getFavorites();
-    return std::any_of(list.begin(), list.end(), [&](auto const& entry) {
-        return canonicalSavedPath(entry) == canonical;
-    });
-}
+// Favorites are a plain list of canonical image paths; the picker's heart
+// filter only shows entries from this list.
+bool isFavorite(std::string const& savedPath);
 
-inline void setFavorite(std::string const& savedPath, bool favorite) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto list = getFavorites();
-    auto it = std::find_if(list.begin(), list.end(), [&](auto const& entry) {
-        return canonicalSavedPath(entry) == canonical;
-    });
+// Adds or removes the image from the favorites list.
+void setFavorite(std::string const& savedPath, bool favorite);
 
-    if (favorite && it == list.end()) {
-        list.push_back(canonical);
-        Mod::get()->setSavedValue("favorites", list);
-    }
-    else if (!favorite && it != list.end()) {
-        list.erase(it);
-        Mod::get()->setSavedValue("favorites", list);
-    }
-}
-
-inline bool toggleFavorite(std::string const& savedPath) {
-    bool favorite = !isFavorite(savedPath);
-    setFavorite(savedPath, favorite);
-    return favorite;
-}
+// Flips the favorite state and returns the new value.
+bool toggleFavorite(std::string const& savedPath);
 
 // ---------------------------------------------------------------------------
 // background helpers
 // ---------------------------------------------------------------------------
 
-inline std::string textureQualitySuffix() {
-    switch (CCDirector::sharedDirector()->getLoadedTextureQuality()) {
-    case TextureQuality::kTextureQualityHigh:
-        return "-uhd";
-    case TextureQuality::kTextureQualityMedium:
-        return "-hd";
-    default:
-        return "";
-    }
-}
-
-inline bool isImagePath(asp::fs::Path const& path) {
-    auto ext = path.extension();
-    if (!ext)
-        return false;
-
-    std::string lowered(ext->data(), ext->size());
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    return lowered == "png" || lowered == "jpg" || lowered == "jpeg" ||
-           lowered == "bmp" || lowered == "webp" || lowered == "gif";
-}
+std::string textureQualitySuffix();
+bool isImagePath(asp::fs::Path const& path);
 
 // Remembers which interface filename / class a background sprite belongs to,
 // so the picker can save the choice under the same key the hooks look up.
-inline std::string backgroundTag(CCSprite* spr) {
-    if (!spr)
-        return "";
-    if (auto obj = spr->getUserObject("layer-key"_spr))
-        if (auto str = typeinfo_cast<CCString*>(obj))
-            return str->getCString();
-    return "";
-}
-
-inline void setBackgroundTag(CCSprite* spr, std::string const& key) {
-    if (spr)
-        spr->setUserObject("layer-key"_spr, CCString::create(key));
-}
-
-inline std::string backgroundKeyFor(CCSprite* spr, std::string const& fallback) {
-    if (auto tag = backgroundTag(spr); !tag.empty())
-        return tag;
-
-    if (spr) {
-        // walk up to the topmost node that is still inside the running scene
-        CCNode* node = spr->getParent();
-        while (node && node->getParent() && !typeinfo_cast<CCScene*>(node->getParent()))
-            node = node->getParent();
-
-        if (node && typeinfo_cast<CCLayer*>(node)) {
-            std::string name{geode::cocos::getObjectName(node)};
-            if (!name.empty() && !name.starts_with("CC"))
-                return name;
-        }
-    }
-
-    return fallback;
-}
+std::string backgroundTag(CCSprite* spr);
+void setBackgroundTag(CCSprite* spr, std::string const& key);
+std::string backgroundKeyFor(CCSprite* spr, std::string const& fallback);
 
 // Remembers how a background sprite looked before this mod replaced its frame,
 // so the picker can switch back to the default when the applied one is toggled
@@ -388,25 +163,10 @@ public:
     cocos2d::CCPoint position;
     cocos2d::ccColor3B color = ccWHITE;
 
-    static BackgroundSnapshot* capture(cocos2d::CCSprite* spr) {
-        auto snapshot = new BackgroundSnapshot();
-        if (spr) {
-            snapshot->frame = spr->displayFrame();
-            snapshot->scaleX = spr->getScaleX();
-            snapshot->scaleY = spr->getScaleY();
-            snapshot->position = spr->getPosition();
-            snapshot->color = spr->getColor();
-        }
-        snapshot->autorelease();
-        return snapshot;
-    }
+    static BackgroundSnapshot* capture(cocos2d::CCSprite* spr);
 };
 
-inline void rememberDefaultBackground(cocos2d::CCSprite* spr) {
-    if (!spr || spr->getUserObject("default-background"_spr))
-        return;
-    spr->setUserObject("default-background"_spr, BackgroundSnapshot::capture(spr));
-}
+void rememberDefaultBackground(cocos2d::CCSprite* spr);
 
 // ---------------------------------------------------------------------------
 // main menu animated background
@@ -417,45 +177,11 @@ inline void rememberDefaultBackground(cocos2d::CCSprite* spr) {
 // can end up with visible but unresponsive buttons. Keep the layer alive
 // underneath our covering background and cut its touch input instead; the
 // original z-order is remembered for revealMenuGameLayer.
-inline void coverMenuGameLayer(cocos2d::CCNode* layer) {
-    auto menu = typeinfo_cast<MenuLayer*>(layer);
-    if (!menu || !menu->m_menuGameLayer)
-        return;
-
-    auto gameLayer = menu->m_menuGameLayer;
-    // Store the original z-order once; its presence also marks the layer as
-    // covered for revealMenuGameLayer.
-    if (!gameLayer->getUserObject("menu-game-z"_spr)) {
-        gameLayer->setUserObject(
-            "menu-game-z"_spr, cocos2d::CCInteger::create(gameLayer->getZOrder())
-        );
-    }
-
-    gameLayer->setVisible(true);
-    gameLayer->setTouchEnabled(false);
-    // MenuLayer's covering background is added at z = -19.
-    gameLayer->setZOrder(-20);
-}
+void coverMenuGameLayer(cocos2d::CCNode* layer);
 
 // Undoes coverMenuGameLayer once our covering background is removed: the
 // animated background gets its original z-order and touch input back.
-inline void revealMenuGameLayer(cocos2d::CCNode* layer) {
-    auto menu = typeinfo_cast<MenuLayer*>(layer);
-    if (!menu || !menu->m_menuGameLayer)
-        return;
-
-    auto gameLayer = menu->m_menuGameLayer;
-    auto stored = gameLayer->getUserObject("menu-game-z"_spr);
-    if (!stored)
-        return;
-
-    if (auto number = typeinfo_cast<cocos2d::CCInteger*>(stored))
-        gameLayer->setZOrder(number->getValue());
-    gameLayer->setUserObject("menu-game-z"_spr, nullptr);
-
-    gameLayer->setVisible(true);
-    gameLayer->setTouchEnabled(true);
-}
+void revealMenuGameLayer(cocos2d::CCNode* layer);
 
 // Background switches fade out, swap, then fade back in. Both halves take
 // 0.2 seconds.
@@ -465,58 +191,9 @@ inline constexpr int BACKGROUND_FADE_TAG = 0x4247;
 // Runs `apply` on the sprite halfway through a fade-out / fade-in pair. The
 // final opacity is remembered on the sprite so two quick switches do not end
 // with an invisible background.
-inline void runBackgroundFade(cocos2d::CCSprite* spr, std::function<void()> apply) {
-    if (!spr) {
-        if (apply)
-            apply();
-        return;
-    }
+void runBackgroundFade(cocos2d::CCSprite* spr, std::function<void()> apply);
 
-    GLubyte targetOpacity = spr->getOpacity();
-    if (auto stored = spr->getUserObject("fade-opacity"_spr))
-        if (auto number = typeinfo_cast<cocos2d::CCInteger*>(stored))
-            targetOpacity = static_cast<GLubyte>(number->getValue());
-
-    if (!spr->isRunning() || !apply) {
-        if (apply)
-            apply();
-        return;
-    }
-
-    spr->setUserObject("fade-opacity"_spr, cocos2d::CCInteger::create(targetOpacity));
-    spr->stopActionByTag(BACKGROUND_FADE_TAG);
-
-    auto sequence = cocos2d::CCSequence::create(
-        cocos2d::CCFadeTo::create(BACKGROUND_FADE_TIME, 0),
-        geode::cocos::CallFuncExt::create(std::move(apply)),
-        cocos2d::CCFadeTo::create(BACKGROUND_FADE_TIME, targetOpacity),
-        nullptr
-    );
-    sequence->setTag(BACKGROUND_FADE_TAG);
-    spr->runAction(sequence);
-}
-
-inline bool restoreDefaultBackground(cocos2d::CCSprite* spr) {
-    if (!spr)
-        return false;
-
-    auto snapshot = static_cast<BackgroundSnapshot*>(
-        spr->getUserObject("default-background"_spr)
-    );
-    if (!snapshot)
-        return false;
-
-    runBackgroundFade(spr, [spr, snapshot]() {
-        if (snapshot->frame)
-            spr->setDisplayFrame(snapshot->frame);
-        spr->setScaleX(snapshot->scaleX);
-        spr->setScaleY(snapshot->scaleY);
-        spr->setPosition(snapshot->position);
-        // Restored backgrounds always show at full white, like applied ones.
-        spr->setColor(ccc3(255, 255, 255));
-    });
-    return true;
-}
+bool restoreDefaultBackground(cocos2d::CCSprite* spr);
 
 // How an applied image is mapped onto the screen.
 enum class ImagePlacement : int64_t {
@@ -529,183 +206,36 @@ enum class ImagePlacement : int64_t {
 // {"Background/foo.png": 2}. The old single "image-placement" scalar is kept
 // only as the default for images that have no entry yet, so existing installs
 // keep their previous fit mode until each image is changed individually.
-inline std::map<std::string, int64_t> getImagePlacements() {
-    return Mod::get()->getSavedValue<std::map<std::string, int64_t>>("image-placements");
-}
-
-inline ImagePlacement getDefaultImagePlacement() {
-    return static_cast<ImagePlacement>(
-        Mod::get()->getSavedValue<int64_t>("image-placement", 0)
-    );
-}
+std::map<std::string, int64_t> getImagePlacements();
+ImagePlacement getDefaultImagePlacement();
 
 // Looks up the fit mode of one image; falls back to the legacy default.
-inline ImagePlacement getImagePlacementFor(std::string const& savedPath) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto placements = getImagePlacements();
-    if (auto it = placements.find(canonical); it != placements.end())
-        return static_cast<ImagePlacement>(it->second);
-    return getDefaultImagePlacement();
-}
-
-inline ImagePlacement getImagePlacementForFile(asp::fs::Path const& file) {
-    return getImagePlacementFor(pathToSaved(file));
-}
-
-inline void setImagePlacementFor(std::string const& savedPath, ImagePlacement placement) {
-    auto canonical = canonicalSavedPath(savedPath);
-    auto placements = getImagePlacements();
-    placements[canonical] = static_cast<int64_t>(placement);
-    Mod::get()->setSavedValue("image-placements", placements);
-}
-
-inline void setImagePlacementForFile(asp::fs::Path const& file, ImagePlacement placement) {
-    setImagePlacementFor(pathToSaved(file), placement);
-}
-
-inline char const* imagePlacementName(ImagePlacement placement) {
-    switch (placement) {
-        case ImagePlacement::Fit: return "Fit";
-        case ImagePlacement::Fill: return "Fill";
-        default: return "Stretch";
-    }
-}
+ImagePlacement getImagePlacementFor(std::string const& savedPath);
+ImagePlacement getImagePlacementForFile(asp::fs::Path const& file);
+void setImagePlacementFor(std::string const& savedPath, ImagePlacement placement);
+void setImagePlacementForFile(asp::fs::Path const& file, ImagePlacement placement);
+char const* imagePlacementName(ImagePlacement placement);
 
 // Applies `path` to `spr` using that image's own placement mode.
 // `animate == true`  : fade the old frame out, swap at the midpoint, fade in.
 // `animate == false` : swap immediately (used when a covering background is
 //                      created while invisible, then faded in by the caller,
 //                      so the default material never flashes).
-inline bool applyImageToSprite(
+bool applyImageToSprite(
     CCSprite* spr,
     asp::fs::Path const& path,
     bool animate = true
-) {
-    if (!spr || path.empty() || !path.exists())
-        return false;
-
-    rememberDefaultBackground(spr);
-
-    auto image = CCSprite::create(path.string().c_str());
-    if (!image)
-        return false;
-
-    // A sprite that belongs to the interface itself (i.e. not a covering
-    // background created by this mod) is tagged with the game's conventional
-    // background ID once an image is applied to it, so the applied wallpaper
-    // stays discoverable as "background". Mod-created coverings keep the
-    // namespaced "background"_spr ID assigned by their callers.
-    std::string ourID = "background"_spr;
-    if (spr->getID() != ourID)
-        spr->setID("background");
-
-    // Keep the decoded sprite alive until the swap happens halfway through
-    // the fade.
-    geode::Ref<CCSprite> imageRef = image;
-    auto placement = getImagePlacementForFile(path);
-
-    auto applyNow = [spr, imageRef, placement]() {
-        if (!imageRef)
-            return;
-        if (auto frame = imageRef->displayFrame())
-            spr->setDisplayFrame(frame);
-
-        auto winSize = CCDirector::sharedDirector()->getWinSize();
-        auto size = spr->getContentSize();
-        if (size.width > 0.f && size.height > 0.f) {
-            float scaleX = winSize.width / size.width;
-            float scaleY = winSize.height / size.height;
-
-            switch (placement) {
-                case ImagePlacement::Fit: {
-                    float scale = std::min(scaleX, scaleY);
-                    scaleX = scaleY = scale;
-                    break;
-                }
-                case ImagePlacement::Fill: {
-                    float scale = std::max(scaleX, scaleY);
-                    scaleX = scaleY = scale;
-                    break;
-                }
-                default:
-                    break; // Stretch: per-axis scale already computed
-            }
-
-            spr->setScaleX(scaleX);
-            spr->setScaleY(scaleY);
-
-            // Center the image on screen for every mode and anchor.
-            auto anchor = spr->getAnchorPoint();
-            spr->setPosition(ccp(
-                winSize.width * 0.5f + (anchor.x - 0.5f) * size.width * scaleX,
-                winSize.height * 0.5f + (anchor.y - 0.5f) * size.height * scaleY
-            ));
-        }
-    };
-
-    // A newly created covering background applies its first image instantly
-    // while invisible; the caller fades it in afterwards. Fading the swap
-    // here would briefly show the default material.
-    if (!animate) {
-        applyNow();
-        return true;
-    }
-
-    runBackgroundFade(spr, applyNow);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// background replacement used by all hooks
-// ---------------------------------------------------------------------------
+);
 
 // `keyOverride` lets scoped call sites (per-level id, daily/weekly/event,
 // gauntlet map, list name) use their real saved key instead of the layer's
 // class name, which backgroundKeyFor would return for existing sprites.
-inline bool tryReplace(
+bool tryReplace(
     CCSprite* spr,
     std::string subFolder,
     std::string fileName,
     std::string const& keyOverride = std::string()
-) {
-    if (!spr)
-        return false;
-
-    const std::string key = keyOverride.empty()
-        ? backgroundKeyFor(spr, fileName)
-        : keyOverride;
-    const std::string quality = textureQualitySuffix();
-
-    // A path explicitly chosen in the picker always wins.
-    if (auto savedPath = savedToPath(getSavedBackground(key)); !savedPath.empty()) {
-        if (applyImageToSprite(spr, savedPath)) {
-            setBackgroundTag(spr, key);
-            return true;
-        }
-    }
-
-    // Otherwise fall back to the legacy per-folder layout, then flat files in
-    // the config root (e.g. config/MenuLayer.png).
-    const std::vector<asp::fs::Path> candidates = {
-        configDir() / subFolder / (fileName + quality + ".png"),
-        configDir() / subFolder / (fileName + ".png"),
-        configDir() / (fileName + quality + ".png"),
-        configDir() / (fileName + ".png"),
-        configDir() / (key + quality + ".png"),
-        configDir() / (key + ".png"),
-    };
-
-    for (auto const& path : candidates) {
-        if (!path.exists())
-            continue;
-        if (applyImageToSprite(spr, path)) {
-            setBackgroundTag(spr, key);
-            return true;
-        }
-    }
-
-    return false;
-}
+);
 
 // ---------------------------------------------------------------------------
 // in-game background picker
@@ -722,7 +252,6 @@ class BackgroundPreviewPopup : public Popup {
 protected:
     asp::fs::Path m_file;
     BackgroundPopup* m_owner = nullptr;
-    cocos2d::CCSprite* m_favoriteIcon = nullptr;
     cocos2d::CCSprite* m_applyIcon = nullptr;
     geode::LazySprite* m_image = nullptr;
     cocos2d::CCClippingNode* m_imageClip = nullptr;
@@ -738,7 +267,6 @@ protected:
     void loadImage();
     void updateImageLayout();
     bool isApplied() const;
-    void updateApplyIcon();
     void enterRenameMode();
     void exitRenameMode();
     void updateRenameButtons();
@@ -748,11 +276,15 @@ protected:
     void onCyclePlacement(cocos2d::CCObject* sender);
     void onApply(cocos2d::CCObject* sender);
     void onDelete(cocos2d::CCObject* sender);
-    void onFavorite(cocos2d::CCObject* sender);
     void onRefresh(cocos2d::CCObject* sender);
+    void onHandover(cocos2d::CCObject* sender);
 
 public:
     static BackgroundPreviewPopup* create(asp::fs::Path const& file, BackgroundPopup* owner);
+
+    // Syncs the apply button's icon with the saved state. Public because the
+    // replacement popup refreshes this window after rewriting saved entries.
+    void updateApplyIcon();
 };
 
 // One editable background scope on screens that support more than the plain
@@ -826,5 +358,44 @@ public:
     void onOpenConfigFolder(cocos2d::CCObject* sender);
     void clearBackground();
 
+    // Saved path of the image that is currently in effect for the edited
+    // scope, or "" when the default material applies. Used by the replacement
+    // popup to know whether the current screen is affected.
+    std::string effectiveSavedPath();
+    // Re-resolves the effective image and re-applies it to the live sprite.
+    // Called after a replacement changed the saved entries.
+    void reapplyEffectiveBackground();
+
     friend class BackgroundPreviewPopup;
+};
+
+// Popup used by the preview window's replacement button: it lists every image
+// the mod knows about (from display-names, including files that no longer
+// exist) and lets the user pick one to replace with the image currently open in
+// the preview. Confirming rewrites every saved interface background that used
+// the picked image, so those screens show the previewed image instead.
+class BackgroundSwapPopup : public Popup {
+protected:
+    asp::fs::Path m_source;                    // image that stays / replaces
+    std::vector<asp::fs::Path> m_targets;      // images that can be replaced
+    std::map<std::string, std::string> m_names; // canonical path -> display name
+    BackgroundPopup* m_owner = nullptr;        // picker to refresh
+    BackgroundPreviewPopup* m_preview = nullptr; // window showing the source
+    geode::ScrollLayer* m_list = nullptr;
+
+    bool init(
+        asp::fs::Path const& source,
+        BackgroundPopup* owner,
+        BackgroundPreviewPopup* preview
+    );
+    void collectTargets();
+    cocos2d::CCNode* createRow(asp::fs::Path const& file, int index);
+    void onReplace(cocos2d::CCObject* sender);
+
+public:
+    static BackgroundSwapPopup* create(
+        asp::fs::Path const& source,
+        BackgroundPopup* owner,
+        BackgroundPreviewPopup* preview
+    );
 };

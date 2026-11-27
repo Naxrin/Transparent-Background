@@ -1,7 +1,23 @@
-#include <alphalaneous.alphas_geode_utils/include/ObjectModify.hpp>
 #include "head.hpp"
 
-// Geode
+#include <Geode/utils/string.hpp>
+#include <Geode/modify/Field.hpp>
+#include <arc/util/Typename.hpp>
+
+// Dependencies are extracted either with their package layout (headers under
+// include/) or with the headers at the dependency root. Accept both.
+#if __has_include(<alphalaneous.alphas_geode_utils/include/ObjectModify.hpp>)
+#include <alphalaneous.alphas_geode_utils/include/ObjectModify.hpp>
+#elif __has_include(<alphalaneous.alphas_geode_utils/ObjectModify.hpp>)
+#include <alphalaneous.alphas_geode_utils/ObjectModify.hpp>
+#else
+#error "alphalaneous.alphas_geode_utils headers were not found"
+#endif
+
+// hooks for interfaces provided by other mods
+
+// Geode mod browser. The theme background (SwelvyBG or a custom theme) is
+// hidden and our covering sprite is added above it.
 class $nodeModify(ModsLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("geode")) return;
@@ -29,7 +45,8 @@ class $nodeModify(PackSelectLayer) {
 	}
 };
 
-// Better Info
+// Better Info: every page below hides its own "cvolton.betterinfo/background"
+// node and receives a covering sprite instead (cover pattern).
 class $nodeModify(CustomCreatorLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
@@ -114,7 +131,8 @@ class $nodeModify(RewardViewLayer) {
 	}
 };
 
-// GD Utils
+// GD Utils: this page does not assign IDs to its sprites, so the first
+// CCSprite child is the background and its texture is replaced in place.
 class $nodeModify(MoreLeaderboards) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("gd-utils")) return;
@@ -125,7 +143,9 @@ class $nodeModify(MoreLeaderboards) {
 	}
 };
 
-// Globed
+// Globed: the level list page has several sprites, its background is the
+// second CCSprite child. Other Globed pages own a "background" node with an
+// ID and are handled by the cover pattern above.
 class $nodeModify(GlobedLevelListLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG")) return;
@@ -281,7 +301,7 @@ class $nodeModify(GPFeedbackLayer) {
 
 class $nodeModify(GPKofiLayer) {
 	void modify() {
-		if (Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("garage-plus")) return;
+		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("garage-plus")) return;
 		auto bg = geode::createLayerBG();
 		tryReplace(bg, "layers", "omgrod.garage_plus-GPKofiLayer");
 		bg->setColor(ccc3(255, 255, 255));
@@ -367,7 +387,7 @@ class $nodeModify(NewgroundsBrowserLayer) {
 	}
 };
 
-// Secret Layer 6
+// Same as GD Utils, its background is the first CCSprite child without an ID.
 class $nodeModify(SecretLayer6R) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG")) return;
