@@ -1,4 +1,4 @@
-# 5.8.0
+# 5.8.1
 - Bump version to geode 6.x @ GD 2.2091
 - Background picker rework with a user-friendly popup!
   - Switch wallpers in-game with Fade transitions
