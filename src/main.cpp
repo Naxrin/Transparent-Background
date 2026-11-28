@@ -48,11 +48,24 @@ NineSlice* replaceNode(CCScale9Sprite* target, const char* sprite, GLubyte alpha
 
 }
 
+// Whether the one-time "where come these black frames?" prompt has been
+// answered. The prompt is shown from EditLevelLayer::onBack / LevelSearchLayer::onBack,
+// which have no iOS binding address, so it can never be answered there. iOS is
+// treated as answered so that the Replace Frames and Frames Opacity settings
+// still apply instead of the first-run preview.
+static bool framePromptAnswered() {
+#if defined(GEODE_IS_IOS)
+	return true;
+#else
+	return Mod::get()->getSavedValue<bool>("replace-notify", false);
+#endif
+}
+
 // Opacity of the blacked-out text frames (level name, description, list
 // title). Before the user has answered the first edit-layer prompt, 144 is the
 // preview value shown in that dialog.
 static GLubyte frameOpacity() {
-	return Mod::get()->getSavedValue<bool>("replace-notify", false)
+	return framePromptAnswered()
 		? static_cast<GLubyte>(
 			Mod::get()->getSettingValue<int64_t>("frame-opacity")
 		)
@@ -64,7 +77,7 @@ static GLubyte frameOpacity() {
 // frames are replaced, afterwards the user's Replace Frames setting decides.
 static bool shouldReplaceFrames() {
 	return Mod::get()->getSettingValue<bool>("replace-frames")
-		|| !Mod::get()->getSavedValue<bool>("replace-notify", false);
+		|| !framePromptAnswered();
 }
 
 // Applies the mod's black semi-transparent look to one text frame. Either the
@@ -273,6 +286,10 @@ class $modify(EditLevelLayer) {
 		return true;
     }
 
+// iOS has no binding address for EditLevelLayer::onBack (Windows and macOS
+// only), so the one-time prompt can never run there; framePromptAnswered()
+// makes iOS behave as if the user had already answered it.
+#if !defined(GEODE_IS_IOS)
 	void onBack(CCObject* sender) {
 		if (!Mod::get()->setSavedValue("replace-notify", true))
 			geode::createQuickPopup(
@@ -294,6 +311,7 @@ class $modify(EditLevelLayer) {
 		else
 			EditLevelLayer::onBack(sender);
 	}
+#endif
 
 };
 
@@ -391,6 +409,17 @@ class $modify(SafeLevelBrowserLayer, LevelBrowserLayer) {
 
     // The known places where the game may re-color the background; each hook
     // calls the original first so the game's own tint is then overwritten.
+    //
+    // These two are only a head start: keepSafeTint above re-applies the tint
+    // every frame, so skipping them costs at most one frame of the game's own
+    // color.
+    //
+    // macOS: the 2.2091 bindings give both functions no macOS address (Windows
+    // and iOS only), so overriding them is a hard compile error there ("does
+    // not have an available address in the bindings").
+    // iOS: addresses do exist, but the hooks are skipped on purpose so both
+    // Apple platforms follow the same code path.
+    #if !defined(GEODE_IS_MACOS) && !defined(GEODE_IS_IOS)
     void updateBackgroundColor() {
         LevelBrowserLayer::updateBackgroundColor();
         forceSafeTint(this);
@@ -400,6 +429,7 @@ class $modify(SafeLevelBrowserLayer, LevelBrowserLayer) {
         LevelBrowserLayer::onSafeMode(sender);
         forceSafeTint(this);
     }
+    #endif
 
     void loadLevelsFinished(cocos2d::CCArray* levels, char const* key, int type) {
         LevelBrowserLayer::loadLevelsFinished(levels, key, type);
@@ -485,9 +515,9 @@ class $modify(LevelSearchLayer) {
 		if (!LevelSearchLayer::init(p)) return false;
 
 		// frames
-		GLubyte alpha = Mod::get()->getSavedValue<bool>("replace-notify", false) ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
+		GLubyte alpha = framePromptAnswered() ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
 
-		if (Mod::get()->getSettingValue<bool>("replace-frames") || !Mod::get()->getSavedValue<bool>("replace-notify", false)) {
+		if (Mod::get()->getSettingValue<bool>("replace-frames") || !framePromptAnswered()) {
 			if (auto n = this->getChildByID("level-search-bg"))
 				this->addChild(replaceNode(static_cast<CCScale9Sprite*>(n), "square02b_001.png", alpha));
 
@@ -535,6 +565,8 @@ class $modify(LevelSearchLayer) {
 
 		return true;
     }
+// Same iOS limitation as EditLevelLayer::onBack above.
+#if !defined(GEODE_IS_IOS)
 	void onBack(CCObject* sender) {
 		if (!Mod::get()->setSavedValue("replace-notify", true))
 			geode::createQuickPopup(
@@ -556,6 +588,7 @@ class $modify(LevelSearchLayer) {
 		else
 			LevelSearchLayer::onBack(sender);
 	}
+#endif
 };
 
 // Leaderboards page: replace its own background sprite in place, keyed by the
@@ -642,6 +675,10 @@ class $modify(LevelListLayer) {
 		return true;
     }
 
+// iOS has no binding address for LevelListLayer::cloneList (Windows and macOS
+// only), so the "copy background on clone" hand-off cannot run there. The
+// clone itself still works, it just does not inherit the source background.
+#if !defined(GEODE_IS_IOS)
 	void cloneList() {
 		g_pendingListClone = {};
 		if (Mod::get()->getSettingValue<bool>("copy-background-on-clone") && this->m_levelList) {
@@ -651,6 +688,7 @@ class $modify(LevelListLayer) {
 		}
 		LevelListLayer::cloneList();
 	}
+#endif
 };
 
 // ---------------------------------------------------------------------------

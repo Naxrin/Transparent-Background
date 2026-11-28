@@ -1833,6 +1833,18 @@ static std::vector<BackgroundScope> backgroundScopesForLayer(cocos2d::CCNode* la
     return scopes;
 }
 
+// The macOS bindings never emit LevelAreaLayer's vtable/typeinfo (its
+// out-of-line destructor has no macOS address), so typeinfo_cast on it cannot
+// link there: "undefined symbol: typeinfo for LevelAreaLayer". The Itanium
+// runtime type name does not need the typeinfo object, so compare that instead.
+static bool isLevelAreaLayer(cocos2d::CCNode* node) {
+#if defined(GEODE_IS_MACOS)
+    return std::string_view(geode::cast::getRuntimeTypeName(node)) == "14LevelAreaLayer";
+#else
+    return typeinfo_cast<LevelAreaLayer*>(node) != nullptr;
+#endif
+}
+
 // LevelAreaLayer / LevelAreaInnerLayer have no static get() accessor, so find
 // them among the running scene's children by type instead.
 static bool inLevelAreaScreen() {
@@ -1841,7 +1853,7 @@ static bool inLevelAreaScreen() {
         return false;
 
     for (auto child : CCArrayExt<cocos2d::CCNode*>(scene->getChildren())) {
-        if (typeinfo_cast<LevelAreaLayer*>(child) || typeinfo_cast<LevelAreaInnerLayer*>(child))
+        if (isLevelAreaLayer(child) || typeinfo_cast<LevelAreaInnerLayer*>(child))
             return true;
     }
     return false;
