@@ -1,17 +1,13 @@
-# 5.8.1
+# 5.7.0
 - Bump version to geode 6.x @ GD 2.2091
 - Background picker rework with a user-friendly popup!
   - Switch wallpers in-game with Fade transitions
   - Optional Stretch / Fit / Fill placement
-- Image handover: from the preview window, move every interface that uses an image over to another image at once
+  - Image handover: from the preview window, move every interface that uses an image over to another image at once
 - The Safe's background tint is controlled by the mod (gray for Daily/Weekly with Dark on, white otherwise)
 - Cloning a level (level info page or editor) or a list can copy its dedicated background (optional)
 - Deleting a level/list clears its dedicated background (optional for saved levels/lists)
-- The create-list page's title frame now uses the same black semi-transparent style as the Edit Level page's name and description frames
-- Dedicated background keys now use stable level/list IDs (`le-…`, `li-…`, `g-…`) instead of names
-
-# 4.7.0
-- Add a background UI so the in-game background change is easier to use i hope
+- The create-list page's title frame is now half transparent
 
 # 4.6.3
 - Add background option to Geode mods browser page
