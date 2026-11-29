@@ -24,18 +24,23 @@ NineSlice* replaceNode(CCScale9Sprite* target, const char* sprite, GLubyte alpha
 
 }
 
+// temp design for ios
+static bool framePromptAnswered() {
+#if defined(GEODE_IS_IOS)
+	return true;
+#else
+	return Mod::get()->getSavedValue<bool>("replace-notify", false);
+#endif
+}
+
 #include <Geode/modify/MenuLayer.hpp>
 class $modify(MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
 		if (Mod::get()->getSettingValue<bool>("BG") && Mod::get()->getSettingValue<bool>("menu-layer")) {
-			auto bg = geode::createLayerBG();
+			auto bg = createCoveringBackground(this, -19);
 			tryReplace(bg, "layers", "MenuLayer");
-			bg->setColor(ccc3(255, 255, 255));
-			bg->setZOrder(-19);
-			bg->setID("background"_spr);
-			this->addChild(bg);
-			// HIDE BASEGAMELAYER
+			// hide basegamelayer
 			if (this->m_menuGameLayer)
 				this->m_menuGameLayer->setVisible(false);
 		}
@@ -50,12 +55,8 @@ class $modify(LoadingLayer) {
 		if (Mod::get()->getSettingValue<bool>("BG") && Mod::get()->getSettingValue<bool>("loading-layer")) {
 			if (auto bg0 = this->getChildByID("bg-texture"))
 				bg0->setVisible(false);
-			auto bg = geode::createLayerBG();
+			auto bg = createCoveringBackground(this, -19);
 			tryReplace(bg, "layers", "LoadingLayer");
-			bg->setColor(ccc3(255, 255, 255));
-			bg->setZOrder(-19);
-			bg->setID("background"_spr);
-			this->addChild(bg);
 		}
 		return true;
     }
@@ -68,12 +69,8 @@ class $modify(LevelSelectLayer) {
 		if (Mod::get()->getSettingValue<bool>("BG") && Mod::get()->getSettingValue<bool>("level-select-layer")) {
 			if (auto bg0 = this->getChildByID("background"))
 				bg0->setVisible(false);
-			auto bg = geode::createLayerBG();
+			auto bg = createCoveringBackground(this, -19);
 			tryReplace(bg, "layers", "LevelSelectLayer");
-			bg->setColor(ccc3(255, 255, 255));
-			bg->setZOrder(-19);
-			bg->setID("background"_spr);
-			this->addChild(bg);
 		}
 		return true;
     }
@@ -112,9 +109,9 @@ class $modify(EditLevelLayer) {
     bool init(GJGameLevel* level) {
 		if (!EditLevelLayer::init(level)) return false;
 		// frame
-		GLubyte alpha = Mod::get()->getSavedValue<bool>("replace-notify", false) ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
+		GLubyte alpha = framePromptAnswered() ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
 
-		if (Mod::get()->getSettingValue<bool>("replace-frames") || !Mod::get()->getSavedValue<bool>("replace-notify", false)) {
+		if (Mod::get()->getSettingValue<bool>("replace-frames") || !framePromptAnswered()) {
 			if (auto n = this->getChildByID("level-name-background"))
 				this->addChild(replaceNode(static_cast<CCScale9Sprite*>(n), "square02b_001.png", alpha));
 
@@ -143,6 +140,9 @@ class $modify(EditLevelLayer) {
 		return true;
     }
 
+// iOS has no binding address for onBack (Windows and macOS only), so this
+// one-time prompt cannot be hooked there. macOS and Windows are unaffected.
+#if !defined(GEODE_IS_IOS)
 	void onBack(CCObject* sender) {
 		if (!Mod::get()->setSavedValue("replace-notify", true))
 			geode::createQuickPopup(
@@ -164,6 +164,7 @@ class $modify(EditLevelLayer) {
 		else
 			EditLevelLayer::onBack(sender);
 	}
+#endif
 };
 
 #include <Geode/modify/LevelBrowserLayer.hpp>
@@ -173,7 +174,7 @@ class $modify(LevelBrowserLayer) {
 		if (!Mod::get()->getSettingValue<bool>("BG")) return true;
 		if (auto node = this->getChildByID("background"))
 			if (auto bg = typeinfo_cast<CCSprite*>(node)) {
-				tryReplace(bg, "layers", "LevelBrowwserLayer");
+				tryReplace(bg, "layers", "LevelBrowserLayer");
 				bg->setColor(ccc3(255, 255, 255));
 			}
 		return true;
@@ -189,14 +190,19 @@ class $modify(LevelInfoLayer) {
 			if (auto bg = typeinfo_cast<CCSprite*>(node)) {
 				bool isGauntlet = level->m_gauntletLevel || level->m_gauntletLevel2;
 				bool isTimely = level->m_dailyID.value() > 0;
-				if (!tryReplace(bg, "online_levels", numToString(level->m_levelID.value()))) {
-					if (isGauntlet) {
-						if (!tryReplace(bg, "entry", "gauntlet"))
-							tryReplace(bg, "layers", "LevelInfoLayer");						
-					}
+
+				// Priority: online_levels/<id> > entry/<category> > layers/LevelInfoLayer.
+				// "layers" is the default for every level, so it has to be tried
+				// for ordinary levels and whenever the category image is missing.
+				bool levelApplied = tryReplace(bg, "online_levels", numToString(level->m_levelID.value()));
+				if (!levelApplied) {
+					bool categoryApplied = false;
+					if (isGauntlet)
+						categoryApplied = tryReplace(bg, "entry", "gauntlet");
 					else if (isTimely)
-						if (!tryReplace(bg, "entry", level->m_dailyID.value() > 2000000 ? "event" : (level->m_dailyID.value() > 1000000 ? "weekly" : "daily")))
-							tryReplace(bg, "layers", "LevelInfoLayer");					
+						categoryApplied = tryReplace(bg, "entry", level->m_dailyID.value() > 2000000 ? "event" : (level->m_dailyID.value() > 1000000 ? "weekly" : "daily"));
+					if (!categoryApplied)
+						tryReplace(bg, "layers", "LevelInfoLayer");
 				}
 				bg->setColor(Mod::get()->getSettingValue<bool>("dark") && (isGauntlet || isTimely) ? ccc3(100, 100, 100): ccc3(255, 255, 255));				
 			}
@@ -230,9 +236,9 @@ class $modify(LevelSearchLayer) {
 		if (!LevelSearchLayer::init(p)) return false;
 
 		// frames
-		GLubyte alpha = Mod::get()->getSavedValue<bool>("replace-notify", false) ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
+		GLubyte alpha = framePromptAnswered() ? Mod::get()->getSettingValue<int64_t>("frame-opacity") : 144;
 
-		if (Mod::get()->getSettingValue<bool>("replace-frames") || !Mod::get()->getSavedValue<bool>("replace-notify", false)) {
+		if (Mod::get()->getSettingValue<bool>("replace-frames") || !framePromptAnswered()) {
 			if (auto n = this->getChildByID("level-search-bg"))
 				this->addChild(replaceNode(static_cast<CCScale9Sprite*>(n), "square02b_001.png", alpha));
 
@@ -269,7 +275,6 @@ class $modify(LevelSearchLayer) {
 				static_cast<CCScale9Sprite*>(n)->setColor(ccc3(0, 0, 0));
 			}
 		}
-
 		
 		if (!Mod::get()->getSettingValue<bool>("BG")) return true;
 		if (auto node = this->getChildByID("background"))
@@ -280,6 +285,9 @@ class $modify(LevelSearchLayer) {
 
 		return true;
     }
+// iOS has no binding address for onBack (Windows and macOS only), so this
+// one-time prompt cannot be hooked there. macOS and Windows are unaffected.
+#if !defined(GEODE_IS_IOS)
 	void onBack(CCObject* sender) {
 		if (!Mod::get()->setSavedValue("replace-notify", true))
 			geode::createQuickPopup(
@@ -301,6 +309,7 @@ class $modify(LevelSearchLayer) {
 		else
 			LevelSearchLayer::onBack(sender);
 	}
+#endif
 };
 
 #include <Geode/modify/LeaderboardsLayer.hpp>
@@ -354,19 +363,18 @@ class $modify(GauntletLayer) {
 		if (!GauntletLayer::init(p)) return false;
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("gauntlet-map")) return true;
 
+		// Out of range escape. This has to happen before the game's own
+		// background is hidden, otherwise we would leave the page with no
+		// background at all.
+		if ((int)p <= 0 || (int)p - 1 >= gauntletIndex.size())
+			return true;
+
 		if (auto bg0 = this->getChildByID("background"))
 			bg0->setVisible(false);
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -19);
 
-		// out of index error escape
-		if ((int)p - 1 >= gauntletIndex.size())
-			return true;
 		if (!tryReplace(bg, "gauntlet", gauntletIndex[(int)p - 1]))
 			tryReplace(bg, "layers", "GauntletLayer");
-		bg->setColor({255, 255, 255});
-		bg->setZOrder(-19);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 
 		return true;
     }

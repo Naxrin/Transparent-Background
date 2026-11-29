@@ -1,3 +1,8 @@
+# 5.6.4
+- Bump version to geode 6 and gd 2.2091
+- Add recognition of two new gauntlets: Duality Paradox
+- Fix several stupid issues
+
 # 4.6.3
 - Add background option to Geode mods browser page
 - Polish codes

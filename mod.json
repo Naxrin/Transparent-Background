@@ -1,12 +1,12 @@
 {
-	"geode": "5.3.0",
+	"geode": "6.0.0",
 	"gd": {
-		"win":"2.2081",
-		"android":"2.2081",
-		"mac":"2.2081",
-		"ios":"2.2081"
+		"win":"2.2091",
+		"android":"2.2091",
+		"mac":"2.2091",
+		"ios":"2.2091"
 	},
-	"version": "v4.6.3",
+	"version": "v5.6.4",
 	"id": "naxrin.transparent",
 	"name": "Transparent Background",
 	"developer": "Naxrin",
@@ -18,11 +18,11 @@
 	"early-load": true,
 	"dependencies": {
 		"geode.node-ids": {
-			"version": "v1.23.0",
+			"version": "v1.24.0",
 			"required": true
 		},
 		"alphalaneous.alphas_geode_utils": {
-            "version": "v1.2.0",
+            "version": "v1.3.0-beta.4",
             "required": true
 		}
 	},
@@ -71,6 +71,12 @@
 		"better-info": {
 			"name": "Better Info",
 			"description": "cvolton.betterinfo -> CustomCreatorLayer",
+			"type": "bool",
+			"default": false
+		},
+		"gd-utils": {
+			"name": "GD Utils",
+			"description": "gdutilsdevs.gdutils -> MoreLeaderboards",
 			"type": "bool",
 			"default": false
 		},

@@ -1,16 +1,12 @@
-#include <alphalaneous.alphas_geode_utils/include/ObjectModify.hpp>
+#include "alphalaneous.alphas_geode_utils/ObjectModify.hpp"
 #include "head.hpp"
 
 // Geode
 class $nodeModify(ModsLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("geode")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "geode.loader-ModsLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto swelvy = this->getChildByID("SwelvyBG"))
 			swelvy->setVisible(false);
 	}
@@ -33,12 +29,8 @@ class $nodeModify(PackSelectLayer) {
 class $nodeModify(CustomCreatorLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-CustomCreatorLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -47,12 +39,8 @@ class $nodeModify(CustomCreatorLayer) {
 class $nodeModify(DailyViewLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-DailyViewLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -61,12 +49,8 @@ class $nodeModify(DailyViewLayer) {
 class $nodeModify(LevelSearchViewLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-LevelSearchViewLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -75,12 +59,8 @@ class $nodeModify(LevelSearchViewLayer) {
 class $nodeModify(LeaderboardViewLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-LeaderboardViewLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -89,12 +69,8 @@ class $nodeModify(LeaderboardViewLayer) {
 class $nodeModify(RewardGroupLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-RewardGroupLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -103,12 +79,8 @@ class $nodeModify(RewardGroupLayer) {
 class $nodeModify(RewardViewLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("better-info")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "cvolton.bettterinfo-RewardViewLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("cvolton.betterinfo/background"))
 			oribg->setVisible(false);
 	}
@@ -139,12 +111,8 @@ class $nodeModify(GlobedLevelListLayer) {
 class $nodeModify(GlobedMenuLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("globed")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "dankmeme.globed2-GlobedMenuLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("background"))
 			oribg->setVisible(false);
 	}
@@ -153,12 +121,8 @@ class $nodeModify(GlobedMenuLayer) {
 class $nodeModify(GlobedServersLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("globed")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "dankmeme.globed2-GlobedServersLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("background"))
 			oribg->setVisible(false);
 	}
@@ -193,12 +157,8 @@ class $nodeModify(ServerSwitchLayer) {
 class $nodeModify(GDPSHubLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("gdps-hub")) return;
-	        auto bg = geode::createLayerBG();
-			tryReplace(bg, "layers", "lblazen.gdps_hub-GDPSHubLayer");
-	        bg->setColor(ccc3(255, 255, 255));
-	        bg->setZOrder(-2);
-			bg->setID("background"_spr);
-	        this->addChild(bg);
+	        auto bg = createCoveringBackground(this, -2);
+	        tryReplace(bg, "layers", "lblazen.gdps_hub-GDPSHubLayer");
 	        if (auto oribg = this->getChildByID("background"))
 	        	oribg->setVisible(false);
 		if (auto oribg = this->getChildByID("swelvy-node"))
@@ -268,26 +228,21 @@ class $nodeModify(RouletteSafeLayer) {
 class $nodeModify(GPFeedbackLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("garage-plus")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "omgrod.garage_plus-GPFeedbackLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
-		if (auto oribg = this->getChildByID("menu")->getChildByID("background"))
-			oribg->setVisible(false);
+		// The game's own background lives inside the "menu" node here; guard
+		// the lookup in case that layout changes.
+		if (auto menu = this->getChildByID("menu"))
+			if (auto oribg = menu->getChildByID("background"))
+				oribg->setVisible(false);
 	}
 };
 
 class $nodeModify(GPKofiLayer) {
 	void modify() {
-		if (Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("garage-plus")) return;
-		auto bg = geode::createLayerBG();
+		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("garage-plus")) return;
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "omgrod.garage_plus-GPKofiLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-	        this->addChild(bg);
 	        if (auto oribg = this->getChildByID("background"))
 	            oribg->setVisible(false);
 	}
@@ -297,12 +252,8 @@ class $nodeModify(GPKofiLayer) {
 class $nodeModify(TextureWorkshopLayer) {
 	void modify() {
 		if (!Mod::get()->getSettingValue<bool>("BG") || !Mod::get()->getSettingValue<bool>("texture-workshop")) return;
-		auto bg = geode::createLayerBG();
+		auto bg = createCoveringBackground(this, -2);
 		tryReplace(bg, "layers", "uproxide.textures-TextureWorkshopLayer");
-		bg->setColor(ccc3(255, 255, 255));
-		bg->setZOrder(-2);
-		bg->setID("background"_spr);
-		this->addChild(bg);
 		if (auto oribg = this->getChildByID("background"))
 			oribg->setVisible(false);
 	}
